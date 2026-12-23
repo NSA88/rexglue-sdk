@@ -26,6 +26,7 @@
 #include <rex/ui/virtual_key.h>
 #include <rex/ui/window.h>
 #include "../n1_vblank.h"
+#include "device_refresh.h"
 #include "n6_join.h"
 #if REX_PLATFORM_WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -42,15 +43,6 @@ REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput
 
 REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-through");
 namespace rex::input {
-
-namespace {
-
-// Synthetic devices are parked past every physical ordinal so they cannot push
-// a real pad off guest user 0. SlotAssignment routes them by their synthetic
-// flag and never reads this value.
-constexpr uint32_t kSyntheticOrdinal = UINT32_MAX;
-
-}  // namespace
 
 InputSystem::InputSystem(rex::ui::Window* window) : window_(window) {
 #if REX_PLATFORM_WIN32
@@ -106,89 +98,49 @@ void InputSystem::SetDeviceAssignment(std::unique_ptr<DeviceAssignment> assignme
 
 void InputSystem::RefreshDevices() {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  std::vector<DeviceInfo> seen;
-  std::vector<InputDriver*> owners;
-  std::vector<DeviceInfo> enumerated;
+  refresh_devices_.clear();
+  refresh_owners_.clear();
   for (auto& driver : drivers_) {
-    enumerated.clear();
-    driver->EnumerateDevices(enumerated);
-    for (auto& info : enumerated) {
-      seen.push_back(info);
-      owners.push_back(driver.get());
+    const size_t start = refresh_devices_.size();
+    driver->EnumerateDevices(refresh_devices_);
+    refresh_owners_.reserve(refresh_devices_.size());
+    for (size_t i = start; i < refresh_devices_.size(); ++i) {
+      refresh_owners_.push_back(driver.get());
     }
   }
 
-  // Carry forward ordinals already handed out, so a device keeps its guest user
-  // when another pad is unplugged.
-  bool changed = seen.size() != devices_.size();
-  std::vector<bool> fresh(seen.size(), false);
-  for (size_t i = 0; i < seen.size(); i++) {
-    auto existing = std::find_if(devices_.begin(), devices_.end(),
-                                 [&](const DeviceInfo& d) { return d.id == seen[i].id; });
-    if (existing != devices_.end()) {
-      seen[i].ordinal = existing->ordinal;
-      continue;
-    }
-    fresh[i] = true;
-    changed = true;
-  }
-
-  // Runs after the carry-forward pass so a new device cannot take an ordinal a
-  // live one is still holding. Lowest free rather than a growing counter,
-  // because a reconnected pad arrives as a new device and would otherwise walk
-  // off the end of the guest users.
-  for (size_t i = 0; i < seen.size(); i++) {
-    if (!fresh[i]) {
-      continue;
-    }
-    // Only physical devices consume an ordinal, so the first pad to connect is
-    // guest user 0 however many synthetic devices enumerated ahead of it.
-    if (seen[i].synthetic) {
-      seen[i].ordinal = kSyntheticOrdinal;
-      fresh[i] = false;
-      continue;
-    }
-    auto taken = [&](uint32_t candidate) {
-      for (size_t j = 0; j < seen.size(); j++) {
-        if (!fresh[j] && !seen[j].synthetic && seen[j].ordinal == candidate) {
-          return true;
-        }
+  const detail::RefreshResult result = detail::AssignDeviceOrdinals(
+      devices_, refresh_devices_, refresh_fresh_, refresh_order_);
+  if (result.removed) {
+    for (const auto& old : devices_) {
+      if (std::none_of(refresh_devices_.begin(), refresh_devices_.end(),
+                       [&](const DeviceInfo& d) { return d.id == old.id; })) {
+        active_devices_.Forget(old.id);
       }
-      return false;
-    };
-    uint32_t ordinal = 0;
-    while (taken(ordinal)) {
-      ordinal++;
-    }
-    seen[i].ordinal = ordinal;
-    fresh[i] = false;
-  }
-
-  for (const auto& old : devices_) {
-    if (std::none_of(seen.begin(), seen.end(),
-                     [&](const DeviceInfo& d) { return d.id == old.id; })) {
-      active_devices_.Forget(old.id);
-      changed = true;
     }
   }
 
-  std::vector<size_t> order(seen.size());
-  for (size_t i = 0; i < order.size(); i++) {
-    order[i] = i;
+  if (!result.needs_rebuild) {
+    // Same devices in the same sorted order: refresh metadata in place (driver
+    // names can arrive late) and leave the sorted list untouched.
+    for (size_t i = 0; i < refresh_devices_.size(); ++i) {
+      DeviceInfo& dst = devices_[i];
+      const DeviceInfo& src = refresh_devices_[i];
+      if (dst.name != src.name) dst.name = src.name;
+      if (dst.guid != src.guid) dst.guid = src.guid;
+      dst.synthetic = src.synthetic;
+      device_owners_[i] = refresh_owners_[i];
+    }
+  } else {
+    devices_.clear();
+    device_owners_.clear();
+    for (size_t i : refresh_order_) {
+      devices_.push_back(std::move(refresh_devices_[i]));
+      device_owners_.push_back(refresh_owners_[i]);
+    }
   }
-  // Stable: synthetic devices share one ordinal, and their relative order
-  // decides which answers GetCapabilities when no pad is attached.
-  std::stable_sort(order.begin(), order.end(),
-                   [&](size_t a, size_t b) { return seen[a].ordinal < seen[b].ordinal; });
 
-  devices_.clear();
-  device_owners_.clear();
-  for (size_t i : order) {
-    devices_.push_back(seen[i]);
-    device_owners_.push_back(owners[i]);
-  }
-
-  if (changed && assignment_) {
+  if (result.membership_changed && assignment_) {
     assignment_->OnDevicesChanged(devices_);
     if (n6_join_) {
       // Keyboard routing can change the enumerated set while P2 is
@@ -229,17 +181,17 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
   }
 
   RefreshDevices();
-  std::vector<DeviceId> ids;
-  assignment_->DevicesForUser(user_index, ids);
-  if (ids.empty()) {
+  query_ids_.clear();
+  assignment_->DevicesForUser(user_index, query_ids_);
+  if (query_ids_.empty()) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
   // Prefer the pad in hand, so button glyphs follow it rather than whichever
   // device enumerated first.
   DeviceId chosen = active_devices_.Active(user_index);
-  if (std::find(ids.begin(), ids.end(), chosen) == ids.end()) {
-    chosen = ids.front();
+  if (std::find(query_ids_.begin(), query_ids_.end(), chosen) == query_ids_.end()) {
+    chosen = query_ids_.front();
   }
 
   auto* driver = DriverForDevice(chosen);
@@ -257,12 +209,12 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   }
 
   RefreshDevices();
-  std::vector<DeviceId> ids;
-  assignment_->DevicesForUser(user_index, ids);
+  query_ids_.clear();
+  assignment_->DevicesForUser(user_index, query_ids_);
 
   X_INPUT_STATE merged = {};
   bool any = false;
-  for (DeviceId id : ids) {
+  for (DeviceId id : query_ids_) {
     auto* driver = DriverForDevice(id);
     if (!driver) {
       continue;
@@ -284,7 +236,7 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   if (user_index == 1 && n6_join_ && out_state) {
     // N7's assignment policy verifies P1 and P2 separately. A keyboard
     // slot and a combined keyboard/pad slot are valid join sources too.
-    const auto* second = any && ids.size() == 1 ? DeviceInfoFor(ids.front()) : nullptr;
+    const auto* second = any && query_ids_.size() == 1 ? DeviceInfoFor(query_ids_.front()) : nullptr;
     const bool ready = n6_join_->mixed ? any :
         (second && !second->synthetic && second->ordinal == 1 &&
          std::any_of(devices_.begin(), devices_.end(),
@@ -327,8 +279,8 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
   }
 
   RefreshDevices();
-  std::vector<DeviceId> ids;
-  assignment_->DevicesForUser(user_index, ids);
+  query_ids_.clear();
+  assignment_->DevicesForUser(user_index, query_ids_);
 
   // Every pad on this user belongs to the same player, so all of them buzz.
   // Only pads decide the result: synthetic devices accept any vibration and
@@ -337,7 +289,7 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
   bool any_synthetic = false;
   bool pad_rumbled = false;
   X_RESULT pad_error = X_ERROR_DEVICE_NOT_CONNECTED;
-  for (DeviceId id : ids) {
+  for (DeviceId id : query_ids_) {
     auto* driver = DriverForDevice(id);
     const DeviceInfo* info = DeviceInfoFor(id);
     if (!driver || !info) {
@@ -370,11 +322,11 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
   }
 
   RefreshDevices();
-  std::vector<DeviceId> ids;
-  assignment_->DevicesForUser(user_index, ids);
+  query_ids_.clear();
+  assignment_->DevicesForUser(user_index, query_ids_);
 
   bool any_connected = false;
-  for (DeviceId id : ids) {
+  for (DeviceId id : query_ids_) {
     auto* driver = DriverForDevice(id);
     if (!driver) {
       continue;

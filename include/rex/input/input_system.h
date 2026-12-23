@@ -73,6 +73,14 @@ class InputSystem : public system::IInputSystem {
   std::vector<DeviceInfo> devices_;
   std::vector<InputDriver*> device_owners_;
 
+  // Reused across polls so an unchanged device set does not allocate, sort or
+  // rebuild the list on every guest GetState call.
+  std::vector<DeviceInfo> refresh_devices_;
+  std::vector<InputDriver*> refresh_owners_;
+  std::vector<uint8_t> refresh_fresh_;
+  std::vector<size_t> refresh_order_;
+  std::vector<DeviceId> query_ids_;
+
   // Xam input entries execute on whatever guest thread made the call, and
   // several guest threads can enter RefreshDevices concurrently. Recursive
   // because the locked public methods re-enter through RefreshDevices.
