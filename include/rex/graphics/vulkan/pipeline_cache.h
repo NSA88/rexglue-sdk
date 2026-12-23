@@ -62,6 +62,7 @@ class VulkanPipelineCache {
                       VulkanRenderTargetCache& render_target_cache,
                       VkShaderStageFlags guest_shader_vertex_stages);
   ~VulkanPipelineCache();
+  std::string DriverCacheReport() const;
 
   bool Initialize();
   void Shutdown();
@@ -271,6 +272,7 @@ class VulkanPipelineCache {
   // creation threads, with everything needed from caches pre-looked-up.
   struct PipelineCreationArguments {
     uint8_t priority = 0;
+    bool n8_track = false, n8_prewarm = false;
     std::pair<const PipelineDescription, Pipeline>* pipeline = nullptr;
     const PipelineLayoutProvider* pipeline_layout = nullptr;
     // Guest shader translation (VS or TES depending on host vertex type).
@@ -387,6 +389,24 @@ class VulkanPipelineCache {
   const RegisterFile& register_file_;
   VulkanRenderTargetCache& render_target_cache_;
   VkShaderStageFlags guest_shader_vertex_stages_;
+
+  // Owned by this Vulkan device, initialized before workers start and released
+  // after joining them. Never serialize opaque driver data with game shaders.
+  VkPipelineCache n1_driver_cache_ = VK_NULL_HANDLE;
+  PFN_vkDestroyPipelineCache n1_destroy_cache_ = nullptr;
+  std::atomic<uint64_t> n1_driver_calls_{0}, n1_driver_us_{0}, n1_driver_failures_{0};
+
+
+  // Mutated only on the processor thread. Node addresses survive map rehashes.
+  using N8Entry = std::pair<const PipelineDescription, Pipeline>;
+  N8Entry* n8_recent_[128]{};
+  bool n8_enabled_ = false;
+  uint64_t n8_hits_ = 0, n8_probes_ = 0, n8_misses_ = 0;
+  std::filesystem::path n8_base_;
+  std::mutex n8_cost_mutex_;
+  std::unordered_map<uint64_t,uint32_t> n8_costs_;
+  void N8Open(const std::filesystem::path& root, uint32_t title);
+  void N8Checkpoint();
 
   // Temporary storage for AnalyzeUcode calls on the processor thread.
   string::StringBuffer ucode_disasm_buffer_;

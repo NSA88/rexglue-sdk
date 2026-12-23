@@ -29,6 +29,9 @@
 #include <rex/dbg.h>
 #include <rex/logging.h>
 #include <rex/math.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include <rex/thread.h>
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/flags.h>
@@ -38,6 +41,7 @@
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/vulkan/command_processor.h>
+#include <rex/perf/frame_recorder.h>
 #include <rex/graphics/vulkan/pipeline_cache.h>
 #include <rex/graphics/vulkan/render_target_cache.h>
 #include <rex/graphics/vulkan/shader.h>
@@ -52,6 +56,11 @@
 #include <rex/ui/vulkan/util.h>
 
 #include "../fable2/fable2_draw_hacks.h"
+#include "n1_index_binding.h"
+#include "n3_vertex_batch.h"
+#include "n5_float_constants.h"
+#include "n6_descriptor_batch.h"
+#include "../../n1_vblank.h"
 
 // Legacy backend compatibility aliases for shared readback controls.
 REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
@@ -59,6 +68,7 @@ REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DECLARE(bool, gpu_sync_at_frame_start);
+REXCVAR_DECLARE(bool, log_guest_fps);
 REXCVAR_DEFINE_BOOL(vulkan_async_submit, true, "GPU/Vulkan",
                     "Replay recorded GPU commands into Vulkan and submit them on a separate "
                     "thread, so the driver's command recording cost leaves the GPU command "
@@ -121,7 +131,84 @@ REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
 
 namespace rex::graphics::vulkan {
 
+std::string TakeN1UploadReport();
+std::string TakeN1ResolveReport();
+
 namespace {
+
+// Only the command processor thread records index commands. The submit worker
+// replays them unchanged, including across incremental PublishSubmitJob calls.
+thread_local n1::IndexBinding<VkBuffer> n1_index_binding;
+thread_local n3::VertexStats n3_vertices;
+thread_local n3::PassWindow<64> n3_pass_window;
+thread_local uint64_t n3_delayed_pass_ns = 0;
+thread_local uint64_t n3_full_query_slots = 0;
+thread_local bool n3_profile = false;
+// Single producer and single submitter. Publication and completion ordering
+// remain unchanged. Only notify when a wait predicate can become true.
+thread_local bool n8_submit = false;
+struct N8WaitWindow {
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point start{}, last{};
+  uint64_t blocked_us{}, fence_us{}, submit_us{}, skipped_wakes{}, slow{}, frames{}, max_us{};
+  void Frame() {
+    const auto now = Clock::now();
+    if (last == Clock::time_point{}) { last = start = now; return; }
+    const auto us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(now-last).count());
+    last = now;
+    ++frames;
+    slow += us > 33333;
+    max_us = std::max(max_us,us);
+    if (now - start < std::chrono::seconds(5)) return;
+    REXGPU_INFO("[n8-wait] swaps={} over33={} worst_us={} queue_full_us={} fence_us={} "
+                "submit_us={} redundant_signals_avoided={}",
+                frames,slow,max_us,blocked_us,fence_us,submit_us,skipped_wakes);
+    *this = {};
+    last = start = now;
+  }
+};
+thread_local N8WaitWindow n8_wait;
+using WaitClock = N8WaitWindow::Clock;
+inline uint64_t N8Elapsed(WaitClock::time_point start) {
+  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(WaitClock::now()-start).count());
+}
+thread_local bool n3_batch = false;
+thread_local bool n5_fx = false;
+thread_local n5::ConstantStats n5_stats;
+thread_local n6::DescriptorBatch<VkDescriptorSet> n6_batch;
+
+std::string TakeN6Report(const void* owner) {
+  if (n6_batch.owner != owner) return {};
+  const auto s = std::exchange(n6_batch.stats, n6::DrawStats{});
+  return fmt::format("\n[n6-draw] empty_set={} original_binds={} candidates={} "
+                     "via_empty={} via_vertex={} saved_binds={}",
+                     int(n6_batch.empty != VK_NULL_HANDLE), s.original_binds, s.candidates,
+                     s.via_empty, s.via_vertex, s.via_empty + s.via_vertex);
+}
+
+std::string TakeN5Report() {
+  if (!n5_fx) return {};
+  const auto s = std::exchange(n5_stats, n5::ConstantStats{});
+  return fmt::format("\n[n5-fx] packets={} changed={} kept_vs={} kept_ps={}",
+                     s.packets, s.changed, s.kept_vertex, s.kept_pixel);
+}
+
+std::string TakeN3Report() {
+  const auto s = std::exchange(n3_vertices, n3::VertexStats{});
+  const auto delayed = std::exchange(n3_delayed_pass_ns, uint64_t(0));
+  const auto full = std::exchange(n3_full_query_slots, uint64_t(0));
+  n3_pass_window.Next();
+  return fmt::format("\n[n3-vertex] enabled={} ranges={} requests={} grouped={} failed={} "
+                     "samples={} sampled_ns={} prior_pass_us={} full_query_slots={}",
+                     int(n3_batch), s.ranges, s.calls, s.multiple, s.failed, s.samples,
+                     s.sampled_ns, delayed / 1000, full);
+}
+
+std::string TakeN1IndexReport() {
+  const auto counts = n1_index_binding.TakeCounters();
+  return fmt::format("\n         [n1-index] enabled={} eligible={} skipped={}",
+                     int(n1_index_binding.enabled()), counts.eligible, counts.skipped);
+}
 
 // glslang default built-in resource limits.
 constexpr TBuiltInResource kGlslangDefaultTBuiltInResource = {
@@ -720,6 +807,61 @@ uint64_t HashImageInfos(VkDescriptorSetLayout layout, const VkDescriptorImageInf
 }
 }  // namespace
 
+uint32_t VulkanCommandProcessor::FindTextureDescriptorSetCacheEntry(uint32_t stage,
+                                                                    uint64_t hash) const {
+  const TextureDescriptorSetCache& cache = texture_descriptor_set_cache_[stage];
+  if (cache.entries.empty()) {
+    return UINT32_MAX;
+  }
+  const uint32_t mask = uint32_t(cache.entries.size()) - 1;
+  for (uint32_t i = uint32_t(hash ^ (hash >> 32)) & mask;; i = (i + 1) & mask) {
+    const TextureDescriptorSetCacheEntry& entry = cache.entries[i];
+    if (entry.generation != texture_descriptor_set_cache_generation_) {
+      return UINT32_MAX;
+    }
+    if (entry.hash == hash) {
+      return i;
+    }
+  }
+}
+
+uint32_t VulkanCommandProcessor::InsertTextureDescriptorSetCacheEntry(uint32_t stage,
+                                                                      uint64_t hash) {
+  TextureDescriptorSetCache& cache = texture_descriptor_set_cache_[stage];
+  const uint64_t generation = texture_descriptor_set_cache_generation_;
+  // At most half full, so probing always ends at an empty slot.
+  if (cache.entries.empty() || (cache.count + 1) * 2 > cache.entries.size()) {
+    std::vector<TextureDescriptorSetCacheEntry> old_entries(
+        std::max(size_t(1024), cache.entries.size() * 2), TextureDescriptorSetCacheEntry{});
+    old_entries.swap(cache.entries);
+    const uint32_t mask = uint32_t(cache.entries.size()) - 1;
+    for (const TextureDescriptorSetCacheEntry& entry : old_entries) {
+      if (entry.generation != generation) {
+        continue;
+      }
+      uint32_t i = uint32_t(entry.hash ^ (entry.hash >> 32)) & mask;
+      while (cache.entries[i].generation == generation) {
+        i = (i + 1) & mask;
+      }
+      cache.entries[i] = entry;
+    }
+    // Indices changed.
+    last_texture_descriptor_set_entries_[stage] = UINT32_MAX;
+  }
+  const uint32_t mask = uint32_t(cache.entries.size()) - 1;
+  uint32_t i = uint32_t(hash ^ (hash >> 32)) & mask;
+  while (cache.entries[i].generation == generation && cache.entries[i].hash != hash) {
+    i = (i + 1) & mask;
+  }
+  TextureDescriptorSetCacheEntry& entry = cache.entries[i];
+  if (entry.generation != generation) {
+    ++cache.count;
+    entry.generation = generation;
+    entry.hash = hash;
+  }
+  return i;
+}
+
 // 2x descriptors for texture images because of unsigned and signed bindings.
 const VkDescriptorPoolSize VulkanCommandProcessor::kDescriptorPoolSizeTextures[2] = {
     {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 * kLinkedTypeDescriptorPoolSetCount},
@@ -791,8 +933,16 @@ void VulkanCommandProcessor::InvalidateVertexBufferResidencyRange(uint32_t first
     return;
   }
   last_vfetch = std::min(last_vfetch, uint32_t(vertex_buffer_states_.size() - 1));
-  for (uint32_t vfetch_index = first_vfetch; vfetch_index <= last_vfetch; ++vfetch_index) {
-    InvalidateVertexBufferResidency(vfetch_index);
+  // A word of bits at a time instead of bit by bit.
+  for (uint32_t word = first_vfetch >> 6; word <= last_vfetch >> 6; ++word) {
+    uint64_t bits = UINT64_MAX;
+    if (word == first_vfetch >> 6) {
+      bits &= UINT64_MAX << (first_vfetch & 63);
+    }
+    if (word == last_vfetch >> 6 && (last_vfetch & 63) != 63) {
+      bits &= (uint64_t(1) << ((last_vfetch & 63) + 1)) - 1;
+    }
+    vertex_buffers_in_sync_[word] &= ~bits;
   }
 }
 
@@ -939,6 +1089,19 @@ bool VulkanCommandProcessor::CompileGlslToSpirv(VkShaderStageFlagBits stage,
 }
 
 bool VulkanCommandProcessor::SetupContext() {
+  n1_index_binding.Reset(n1::IndexReuseEnabled());
+  static_assert(kGpuTimestampSlots == 64);
+  n3_batch = !n1_vblank::Enabled("FABLE_N3_NO_BATCH");
+  n8_submit = n1_vblank::Enabled("FABLE_N8_SUBMIT");
+  n8_wait = {};
+  n3_profile = false;
+  n3_vertices = {};
+  n5_fx = n5::FxEnabled();
+  n6_batch = {};
+  if (n6::DrawEnabled()) n6_batch.owner = this;
+  n5_stats = {};
+  n3_pass_window.Next();
+  n3_delayed_pass_ns = n3_full_query_slots = 0;
   if (!CommandProcessor::SetupContext()) {
     REXGPU_ERROR("Failed to initialize base command processor context");
     return false;
@@ -1206,8 +1369,17 @@ bool VulkanCommandProcessor::SetupContext() {
   descriptor_pool_create_info.maxSets = 1;
   descriptor_pool_create_info.poolSizeCount = 1;
   descriptor_pool_create_info.pPoolSizes = descriptor_pool_sizes;
-  if (dfn.vkCreateDescriptorPool(device, &descriptor_pool_create_info, nullptr,
-                                 &shared_memory_and_edram_descriptor_pool_) != VK_SUCCESS) {
+  // An empty descriptor set consumes a set slot, but no descriptors. If
+  // reserving the extra slot fails, retry the original one-set pool.
+  bool extra_slot = false;
+  if (n6_batch.owner == this) {
+    descriptor_pool_create_info.maxSets = 2;
+    extra_slot = dfn.vkCreateDescriptorPool(device, &descriptor_pool_create_info, nullptr,
+                                            &shared_memory_and_edram_descriptor_pool_) == VK_SUCCESS;
+    descriptor_pool_create_info.maxSets = 1;
+  }
+  if (!extra_slot && dfn.vkCreateDescriptorPool(device, &descriptor_pool_create_info, nullptr,
+                                               &shared_memory_and_edram_descriptor_pool_) != VK_SUCCESS) {
     REXGPU_ERROR(
         "Failed to create the Vulkan descriptor pool for shared memory and "
         "EDRAM");
@@ -1225,6 +1397,14 @@ bool VulkanCommandProcessor::SetupContext() {
         "Failed to allocate the Vulkan descriptor set for shared memory and "
         "EDRAM");
     return false;
+  }
+  if (extra_slot) {
+    VkDescriptorSetAllocateInfo empty_info = descriptor_set_allocate_info;
+    empty_info.pSetLayouts = &descriptor_set_layout_empty_;
+    VkDescriptorSet empty = VK_NULL_HANDLE;
+    if (dfn.vkAllocateDescriptorSets(device, &empty_info, &empty) == VK_SUCCESS) {
+      n6_batch.empty = empty;
+    }
   }
   VkDescriptorBufferInfo
       shared_memory_descriptor_buffers_info[SharedMemory::kBufferSize / (128 << 20)];
@@ -2123,6 +2303,8 @@ bool VulkanCommandProcessor::SetupContext() {
 
 void VulkanCommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+  n1_index_binding.Reset(false);
+  if (n6_batch.owner == this) n6_batch = {};
   InvalidateAllVertexBufferResidency();
   ShutdownOcclusionQueryResources();
 
@@ -2410,6 +2592,11 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
   }
 }
 
+REXCVAR_DEFINE_BOOL(vulkan_skip_unchanged_constants, true, "GPU/Vulkan",
+                    "Keep clean float and bool/loop buffers when a guest bulk write "
+                    "repeats their current register bits")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                                                    uint32_t num_registers) {
   if (!num_registers) {
@@ -2443,9 +2630,51 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
     return (usage_map[last_word] & last_mask) != 0;
   };
 
+  auto copy_if_changed = [&](uint32_t clean_buffers) {
+    uint32_t* dest = register_file_->values + start_index;
+    if (!(current_constant_buffers_up_to_date_ & clean_buffers) ||
+        !REXCVAR_GET(vulkan_skip_unchanged_constants)) {
+      memory::copy_and_swap(dest, base, num_registers);
+      return true;
+    }
+
+    uint32_t differences = 0;
+    for (uint32_t i = 0; i < num_registers; ++i) {
+      uint32_t value;
+      std::memcpy(&value, base + i, sizeof(value));
+      value = rex::byte_swap(value);
+      differences |= dest[i] ^ value;
+      dest[i] = value;
+    }
+    return differences != 0;
+  };
+
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    constexpr uint32_t kFloatBuffers =
+        (UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFloatVertex) |
+        (UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFloatPixel);
+    // Track changes for each stage by the exact float4s packed into its
+    // current buffer. Keep the original write path for all other cases.
+    if (n5_fx && frame_open_ && (current_constant_buffers_up_to_date_ & kFloatBuffers) &&
+        start_index <= XE_GPU_REG_SHADER_CONSTANT_511_W && num_registers <= 2 * n5::kStageWords &&
+        REXCVAR_GET(vulkan_skip_unchanged_constants)) {
+      static_assert(XE_GPU_REG_SHADER_CONSTANT_256_X - XE_GPU_REG_SHADER_CONSTANT_000_X ==
+                    n5::kStageWords);
+      static_assert(XE_GPU_REG_SHADER_CONSTANT_511_W - XE_GPU_REG_SHADER_CONSTANT_000_X + 1 ==
+                    2 * n5::kStageWords);
+      constexpr auto vs = UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFloatVertex;
+      constexpr auto ps = UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFloatPixel;
+      current_constant_buffers_up_to_date_ &= ~n5::WritePacket<vs, ps>(
+          register_file_->values + start_index, base, start_index - XE_GPU_REG_SHADER_CONSTANT_000_X,
+          num_registers, current_constant_buffers_up_to_date_, current_float_constant_map_vertex_,
+          current_float_constant_map_pixel_, n3_profile ? &n5_stats : nullptr,
+          range_has_any_constant_usage);
+      return;
+    }
+    if (!copy_if_changed(frame_open_ ? kFloatBuffers : 0)) {
+      return;
+    }
     if (frame_open_) {
       uint32_t first_float_constant = (start_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
       uint32_t last_float_constant = (end_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
@@ -2473,9 +2702,10 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
 
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
       end_index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31) {
-    memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
-    current_constant_buffers_up_to_date_ &=
-        ~(UINT32_C(1) << SpirvShaderTranslator::kConstantBufferBoolLoop);
+    constexpr uint32_t kBoolLoopBuffer = UINT32_C(1) << SpirvShaderTranslator::kConstantBufferBoolLoop;
+    if (copy_if_changed(kBoolLoopBuffer)) {
+      current_constant_buffers_up_to_date_ &= ~kBoolLoopBuffer;
+    }
     return;
   }
 
@@ -2487,7 +2717,30 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
     // aren't recomputed for identical writes.
     uint32_t* dest = register_file_->values + start_index;
     uint32_t first_changed = UINT32_MAX, last_changed = 0;
-    for (uint32_t i = 0; i < num_registers; ++i) {
+    uint32_t i = 0;
+#if defined(__AVX2__)
+    // 8 at a time: byte swap, compare, store, and note the first and last
+    // changed register.
+    const __m256i swap_bytes = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13,
+                                                12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14,
+                                                13, 12);
+    for (; i + 8 <= num_registers; i += 8) {
+      const __m256i value = _mm256_shuffle_epi8(
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + i)), swap_bytes);
+      __m256i* const dest_ptr = reinterpret_cast<__m256i*>(dest + i);
+      const uint32_t same = uint32_t(_mm256_movemask_ps(
+          _mm256_castsi256_ps(_mm256_cmpeq_epi32(value, _mm256_loadu_si256(dest_ptr)))));
+      if (same != 0xFF) {
+        _mm256_storeu_si256(dest_ptr, value);
+        const uint32_t changed = ~same & 0xFF;
+        if (first_changed == UINT32_MAX) {
+          first_changed = i + rex::tzcnt(changed);
+        }
+        last_changed = i + 31 - rex::lzcnt(changed);
+      }
+    }
+#endif
+    for (; i < num_registers; ++i) {
       uint32_t value;
       std::memcpy(&value, base + i, sizeof(value));
       value = rex::byte_swap(value);
@@ -2542,6 +2795,7 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
 
 void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
+  REX_FRAME_ZONE(kSwap);
   SCOPE_profile_cpu_f("gpu");
   SetGpuTimeCategory(kGpuTimeOther);
   vertex_buffers_in_sync_[0] = 0;
@@ -3912,15 +4166,10 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32
 bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                                        IndexBufferInfo* index_buffer_info,
                                        bool major_mode_explicit) {
+  REX_FRAME_ZONE(kDraw);
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
-  // Hand the draw's commands to the submission worker on every return path
-  // (a local class may use the member function's private names).
-  struct PublishOnReturn {
-    VulkanCommandProcessor& command_processor;
-    ~PublishOnReturn() { command_processor.PublishSubmitJob(); }
-  } publish_on_return{*this};
   SetGpuTimeCategory(kGpuTimeDraw);
 
   const RegisterFile& regs = *register_file_;
@@ -3954,6 +4203,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     return IssueCopy();
   }
 
+  // Hand the draw's commands to the submission worker on every return path
+  // (a local class may use the member function's private names).
+  struct PublishOnReturn {
+    VulkanCommandProcessor& command_processor;
+    ~PublishOnReturn() { command_processor.PublishSubmitJob(); }
+  } publish_on_return{*this};
   bool surface_pitch_is_zero = regs.Get<reg::RB_SURFACE_INFO>().surface_pitch == 0;
 
   const ui::vulkan::VulkanDevice::Properties& device_properties = GetVulkanDevice()->properties();
@@ -4287,7 +4542,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // may happen between pipeline configuration and binding.
   pipeline_cache_->GetPipelineAndLayoutByHandle(pipeline_handle, pipeline, pipeline_layout_provider,
                                                 &pipeline_is_placeholder);
-  if (REXCVAR_GET(async_shader_compilation) && pipeline_is_placeholder) {
+  if (pipeline_is_placeholder) {
     // Drawing with the placeholder (which discards every pixel) leaves objects
     // missing for that frame and corrupts any texture rendered by the pass, so
     // wait for the real pipeline instead, as on D3D12. Only the first use of a
@@ -4382,12 +4637,65 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   if (tile_merge_without_window_offset_) {
     register_file_->values[XE_GPU_REG_PA_SC_WINDOW_OFFSET] = 0;
   }
-  draw_util::GetHostViewportInfo(
-      regs, draw_resolution_scale_x, draw_resolution_scale_y, false,
-      device_properties.maxViewportDimensions[0], device_properties.maxViewportDimensions[1], true,
-      normalized_depth_control,
-      host_render_targets_used && render_target_cache_->depth_float24_convert_in_pixel_shader(),
-      host_render_targets_used, pixel_shader && pixel_shader->writes_depth(), viewport_info);
+  // Fable II Vulkan viewport cache, adapted from ReXGlue #764 (BSD-3-Clause).
+  // Copyright 2022, 2023 Ben Vanik. ReXGlue adaptation by Tom Clay, 2026.
+  // Only the pure viewport calculation is memoized. Read the effective
+  // window offset here, after the temporary override for a merged tile.
+  {
+    const bool half_pixel = REXCVAR_GET(half_pixel_offset);
+    const bool convert_depth =
+        host_render_targets_used && render_target_cache_->depth_float24_convert_in_pixel_shader();
+    const bool writes_depth = pixel_shader && pixel_shader->writes_depth();
+    const bool depth_float24 =
+        regs.Get<reg::RB_DEPTH_INFO>().depth_format == xenos::DepthRenderTargetFormat::kD24FS8;
+
+    // Exactly the inputs used by draw_util::GetHostViewportInfo at bc85af4a.
+    // Both origin_bottom_left (false) and allow_reverse_z (true) are fixed
+    // here. Compare register words, preserving signed zeros and NaN bits.
+    using ViewportKey = std::array<uint32_t, 16>;
+    const ViewportKey key = {
+        regs[XE_GPU_REG_PA_CL_CLIP_CNTL],
+        regs[XE_GPU_REG_PA_CL_VTE_CNTL],
+        regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL],
+        regs[XE_GPU_REG_PA_SU_VTX_CNTL],
+        regs[XE_GPU_REG_PA_SC_WINDOW_OFFSET],
+        regs[XE_GPU_REG_PA_CL_VPORT_XSCALE],
+        regs[XE_GPU_REG_PA_CL_VPORT_XOFFSET],
+        regs[XE_GPU_REG_PA_CL_VPORT_YSCALE],
+        regs[XE_GPU_REG_PA_CL_VPORT_YOFFSET],
+        regs[XE_GPU_REG_PA_CL_VPORT_ZSCALE],
+        regs[XE_GPU_REG_PA_CL_VPORT_ZOFFSET],
+        draw_resolution_scale_x,
+        draw_resolution_scale_y,
+        device_properties.maxViewportDimensions[0],
+        device_properties.maxViewportDimensions[1],
+        (half_pixel ? 1u : 0u) | (convert_depth ? 2u : 0u) |
+            (host_render_targets_used ? 4u : 0u) | (writes_depth ? 8u : 0u) |
+            (normalized_depth_control.z_enable ? 16u : 0u) | (depth_float24 ? 32u : 0u),
+    };
+
+    // This cache holds only value copies, never a pointer into guest memory
+    // or a Vulkan handle. An empty cache cannot match an all-zero first draw.
+    struct LastViewport {
+      ViewportKey inputs;
+      draw_util::ViewportInfo output;
+      bool valid;
+    };
+    static thread_local LastViewport last{};
+    if (last.valid && last.inputs == key) {
+      viewport_info = last.output;
+    } else {
+      draw_util::GetHostViewportInfo(
+          regs, draw_resolution_scale_x, draw_resolution_scale_y, false,
+          device_properties.maxViewportDimensions[0], device_properties.maxViewportDimensions[1],
+          true, normalized_depth_control, convert_depth, host_render_targets_used, writes_depth,
+          viewport_info);
+      last.inputs = key;
+      last.output = viewport_info;
+      // Discard a result if the live half-pixel setting changed during the call.
+      last.valid = half_pixel == REXCVAR_GET(half_pixel_offset);
+    }
+  }
 
   // Update dynamic graphics pipeline state.
   UpdateDynamicState(viewport_info, primitive_polygonal, normalized_depth_control, pixel_shader);
@@ -4435,10 +4743,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     return draw_fail("update_bindings");
   }
 
-  // Ensure vertex buffers are resident.
+  // Request the same full guest ranges as before. Collect up to eight changed
+  // slots per draw and keep previous fast paths for identical fetch state.
+  n3::VertexBatch vertices(n3_batch, n3_profile ? &n3_vertices : nullptr);
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
   for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
     uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
+    if (!vfetch_bits_remaining) continue;
+    const uint32_t synced = uint32_t(vertex_buffers_in_sync_[i >> 1] >> ((i & 1) * 32));
+    if (!(vfetch_bits_remaining & ~synced)) continue;
+    // Keep the per-bit checks for partial masks, as requests can invalidate buffers.
     uint32_t j;
     while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
       vfetch_bits_remaining &= ~(uint32_t(1) << j);
@@ -4472,17 +4786,14 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
         continue;
       }
-      if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
-        REXGPU_ERROR(
-            "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
-            "memory",
-            vfetch_constant.address << 2, vfetch_constant.size << 2);
-        return false;
+      if (!vertices.Add(vfetch_index, vfetch_constant.address, vfetch_constant.size,
+                        *shared_memory_, vertex_buffer_states_, vertex_buffers_in_sync_)) {
+        return draw_fail("vertex_buffer_request");
       }
-      state.address = vfetch_constant.address;
-      state.size = vfetch_constant.size;
-      vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
     }
+  }
+  if (!vertices.Flush(*shared_memory_, vertex_buffer_states_, vertex_buffers_in_sync_)) {
+    return draw_fail("vertex_buffer_batch");
   }
 
   // Synchronize the memory pages backing memory scatter export streams, and
@@ -4596,6 +4907,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     deferred_command_buffer_->CmdVkDraw(primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
   } else {
     std::pair<VkBuffer, VkDeviceSize> index_buffer;
+    bool direct_guest_dma = false;
     switch (primitive_processing_result.index_buffer_type) {
       case PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA:
         if (guest_dma_index_scratch_buffer.buffer() != VK_NULL_HANDLE) {
@@ -4604,6 +4916,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         } else {
           index_buffer.first = shared_memory_->buffer();
           index_buffer.second = primitive_processing_result.guest_index_base;
+          direct_guest_dma = true;
         }
         break;
       case PrimitiveProcessor::ProcessedIndexBufferType::kHostConverted:
@@ -4619,13 +4932,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         assert_unhandled_case(primitive_processing_result.index_buffer_type);
         return draw_fail("unexpected_index_buffer_type");
     }
-    deferred_command_buffer_->CmdVkBindIndexBuffer(
-        index_buffer.first, index_buffer.second,
-        primitive_processing_result.host_index_format == xenos::IndexFormat::kInt16
-            ? VK_INDEX_TYPE_UINT16
-            : VK_INDEX_TYPE_UINT32);
+    // All index binds in this stream go through here. A direct guest buffer
+    // stays bound at offset zero, with the original byte address in firstIndex.
+    const bool index16 = primitive_processing_result.host_index_format == xenos::IndexFormat::kInt16;
+    const auto command = n1_index_binding.Prepare(
+        deferred_command_buffer_, direct_guest_dma, index_buffer.first, index16 ? 2u : 4u,
+        index_buffer.second, primitive_processing_result.host_draw_vertex_count,
+        SharedMemory::kBufferSize);
+    if (command.bind) {
+      deferred_command_buffer_->CmdVkBindIndexBuffer(
+          index_buffer.first, command.offset, index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    }
     deferred_command_buffer_->CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count, 1,
-                                              0, 0, 0);
+                                              command.first_index, 0, 0);
   }
 
   // Invalidate textures in memexported memory and watch for changes.
@@ -4891,6 +5210,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_
 }
 
 bool VulkanCommandProcessor::IssueCopy() {
+  REX_FRAME_ZONE(kCopy);
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -5494,6 +5814,7 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_add
 }
 
 void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_submission) {
+  REX_FRAME_ZONE(kFenceWait);
   // Only report once, no need to retry a wait that won't succeed anyway.
   if (device_lost_) {
     return;
@@ -5536,10 +5857,12 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
     // defined by vkQueueSubmit additionally include in the first
     // synchronization scope all commands that occur earlier in submission
     // order."
+    const auto begin_wait = n8_submit ? WaitClock::now() : WaitClock::time_point{};
     VkResult wait_result =
         dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
                             submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
     if (wait_result == VK_SUCCESS) {
+      if (n8_submit) n8_wait.fence_us += N8Elapsed(begin_wait);
       fences_awaited += await_submission - submission_completed_;
     } else {
       REXGPU_ERROR("Failed to await submission completion Vulkan fences");
@@ -5553,7 +5876,8 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
   // that for simplicity.
   while (fences_awaited < fences_total) {
     VkResult fence_status =
-        dfn.vkWaitForFences(device, 1, &submissions_in_flight_fences_[fences_awaited], VK_TRUE, 0);
+        n8_submit ? dfn.vkGetFenceStatus(device,submissions_in_flight_fences_[fences_awaited])
+                  : dfn.vkWaitForFences(device, 1, &submissions_in_flight_fences_[fences_awaited], VK_TRUE, 0);
     if (fence_status != VK_SUCCESS) {
       if (fence_status == VK_ERROR_DEVICE_LOST) {
         device_lost_ = true;
@@ -5589,6 +5913,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
     const uint32_t slot = gpu_timestamp_pending_.front().second;
     gpu_timestamp_pending_.pop_front();
     const uint32_t count = gpu_timestamp_counts_[slot];
+    if (count == kGpuTimestampsPerSlot) ++n3_full_query_slots;
     if (count < 2) {
       continue;
     }
@@ -5610,7 +5935,11 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
       } else if (categories[i] >= kGpuTimePassFirst &&
                  categories[i] < kGpuTimePassFirst + kGpuTimePassSlots) {
         gpu_category_ns_[kGpuTimeDraw] += ns;
-        gpu_pass_ns_[categories[i] - kGpuTimePassFirst] += ns;
+        if (n3_pass_window.Current(slot)) {
+          gpu_pass_ns_[categories[i] - kGpuTimePassFirst] += ns;
+        } else {
+          n3_delayed_pass_ns += ns;
+        }
       }
     }
   }
@@ -5758,6 +6087,8 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     }
 
     // Reset cached state of the command buffer.
+    n3_profile = REXCVAR_GET(log_guest_fps);
+  n1_index_binding.BeginRecording(deferred_command_buffer_, n3_profile);
     dynamic_viewport_update_needed_ = true;
     dynamic_scissor_update_needed_ = true;
     dynamic_depth_bias_update_needed_ = true;
@@ -5854,6 +6185,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
 }
 
 bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+  REX_FRAME_ZONE(kEndSubmission);
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
@@ -5997,6 +6329,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     submissions_in_flight_fences_.push_back(fence);
     fences_free_.pop_back();
 
+    n1_index_binding.EndRecording();
     submit_job_current_ = nullptr;
     deferred_command_buffer_ = closed_command_buffer_.get();
     upload_command_buffer_ = closed_command_buffer_.get();
@@ -6032,6 +6365,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     if (REXCVAR_GET(clear_memory_page_state) && shared_memory_) {
       shared_memory_->SetSystemPageBlocksValidWithGpuDataWritten();
     }
+    if (n8_submit) n8_wait.Frame();
     frame_open_ = false;
     // Submission already closed now, so minus 1.
     closed_frame_submissions_[(frame_current_++) % kMaxFramesInFlight] = GetCurrentSubmission() - 1;
@@ -6079,7 +6413,11 @@ VulkanCommandProcessor::SubmitJob* VulkanCommandProcessor::AcquireSubmitJob() {
     // Bound how far recording may run ahead of the worker. The queued jobs
     // are all finalized (only one submission is open at a time), so the
     // worker makes progress.
-    submit_cv_.wait(lock, [this]() { return submit_queue_.size() < kMaxQueuedSubmitJobs; });
+    if (submit_queue_.size() >= kMaxQueuedSubmitJobs) {
+      const auto start = n8_submit ? WaitClock::now() : WaitClock::time_point{};
+      submit_cv_.wait(lock, [this]() { return submit_queue_.size() < kMaxQueuedSubmitJobs; });
+      if (n8_submit) n8_wait.blocked_us += N8Elapsed(start);
+    }
     if (!submit_jobs_free_.empty()) {
       job = std::move(submit_jobs_free_.back());
       submit_jobs_free_.pop_back();
@@ -6097,9 +6435,12 @@ VulkanCommandProcessor::SubmitJob* VulkanCommandProcessor::AcquireSubmitJob() {
   job->finalized.store(false, std::memory_order_relaxed);
   job->recording = false;
   job->cursor = {};
+  // Only the guest FPS report consumes these timestamps. Decide per job so a
+  // logging toggle leaves submissions already in flight and their slots intact.
   job->timestamp_slot = UINT32_MAX;
-  if (gpu_timestamp_pool_ != VK_NULL_HANDLE) {
+  if (gpu_timestamp_pool_ != VK_NULL_HANDLE && REXCVAR_GET(log_guest_fps)) {
     job->timestamp_slot = gpu_timestamp_slot_next_;
+    n3_pass_window.Begin(job->timestamp_slot);
     gpu_timestamp_slot_next_ = (gpu_timestamp_slot_next_ + 1) % kGpuTimestampSlots;
   }
 
@@ -6143,17 +6484,30 @@ VulkanCommandProcessor::SubmitJob* VulkanCommandProcessor::AcquireSubmitJob() {
   command_buffers_writable_.pop_back();
 
   SubmitJob* job_raw = job.get();
+  bool notify;
   {
     std::lock_guard<std::mutex> lock(submit_mutex_);
+    notify = !n8_submit || (async_submit_ && submit_queue_.empty());
     submit_queue_.push_back(std::move(job));
   }
-  submit_cv_.notify_all();
+  if (notify) submit_cv_.notify_all();
+  else ++n8_wait.skipped_wakes;
   return job_raw;
 }
 
 std::string VulkanCommandProcessor::TakeGpuTimeReport(uint32_t frames) {
-  if (gpu_timestamp_pool_ == VK_NULL_HANDLE || !frames) {
+  if (!frames) {
     return {};
+  }
+  if (gpu_timestamp_pool_ == VK_NULL_HANDLE) {
+    std::string report = TakeN1IndexReport();
+    report += TakeN1UploadReport();
+    report += TakeN1ResolveReport();
+    report += TakeN3Report();
+    report += TakeN5Report();
+    report += TakeN6Report(this);
+    if (pipeline_cache_) report += pipeline_cache_->DriverCacheReport();
+    return report;
   }
   static constexpr const char* kCategoryNames[kGpuTimeCategoryCount] = {
       "other",         "draws",          "tessellated draws", "memexport draws",
@@ -6205,8 +6559,8 @@ std::string VulkanCommandProcessor::TakeGpuTimeReport(uint32_t frames) {
     }
   }
   // Fresh slots for each report, so layouts of earlier scenes (menus,
-  // loading) don't fill the table. Timestamps of submissions still in flight
-  // may land in the new slots - a few draws at the boundary.
+  // loading) don't fill the table. Late submissions count toward GPU totals
+  // but must not be assigned to different layouts in the next window.
   for (uint32_t i = 0; i < kGpuTimePassSlots; ++i) {
     gpu_pass_ns_[i] = 0;
     gpu_pass_draws_[i] = 0;
@@ -6214,6 +6568,13 @@ std::string VulkanCommandProcessor::TakeGpuTimeReport(uint32_t frames) {
   }
   gpu_pass_slots_used_ = 0;
   gpu_pass_last_slot_ = UINT32_MAX;
+  report += TakeN1IndexReport();
+  report += TakeN1UploadReport();
+  report += TakeN1ResolveReport();
+  report += TakeN3Report();
+  report += TakeN5Report();
+  report += TakeN6Report(this);
+  if (pipeline_cache_) report += pipeline_cache_->DriverCacheReport();
   return report;
 }
 
@@ -6280,6 +6641,9 @@ void VulkanCommandProcessor::PublishSubmitJob(bool force) {
   // re-checks the published end), so the full fence is paid once per batch,
   // not once per draw.
   if (force || ++submit_publishes_since_wake_ >= kPublishesPerWake) {
+    // Restart the batch even if the worker was already running. A finalized
+    // job still wakes it unconditionally in EndSubmission.
+    submit_publishes_since_wake_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (submit_worker_waiting_.load(std::memory_order_seq_cst)) {
       WakeSubmitWorker();
@@ -6439,6 +6803,7 @@ bool VulkanCommandProcessor::ProcessSubmitJob(SubmitJob& job, bool wait_for_work
 
 void VulkanCommandProcessor::SubmitWorkerMain() {
   rex::thread::set_current_thread_name("GPU Submit");
+  const bool avoid_spurious = n1_vblank::Enabled("FABLE_N8_SUBMIT");
   while (true) {
     SubmitJob* job;
     {
@@ -6455,12 +6820,14 @@ void VulkanCommandProcessor::SubmitWorkerMain() {
       // Only returns early when shutting down.
       return;
     }
+    bool was_full;
     {
       std::lock_guard<std::mutex> lock(submit_mutex_);
+      was_full = submit_queue_.size() >= kMaxQueuedSubmitJobs;
       submit_jobs_free_.push_back(std::move(submit_queue_.front()));
       submit_queue_.pop_front();
     }
-    submit_cv_.notify_all();
+    if (was_full || !avoid_spurious) submit_cv_.notify_all();
   }
 }
 
@@ -6491,10 +6858,13 @@ void VulkanCommandProcessor::StopSubmitWorker() {
 
 void VulkanCommandProcessor::WaitForSubmitted(uint64_t submission) {
   uint64_t submitted = submissions_submitted_.load(std::memory_order_acquire);
+  if (submitted >= submission) return;
+  const auto begin_wait = n8_submit ? WaitClock::now() : WaitClock::time_point{};
   while (submitted < submission) {
     submissions_submitted_.wait(submitted, std::memory_order_acquire);
     submitted = submissions_submitted_.load(std::memory_order_acquire);
   }
+  if (n8_submit) n8_wait.submit_us += N8Elapsed(begin_wait);
 }
 
 void VulkanCommandProcessor::ClearTransientDescriptorPools() {
@@ -7731,19 +8101,25 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
                                            SpirvShaderTranslator::kDescriptorSetTexturesPixel};
   if (texture_descriptor_set_cache_submission_ != submission_current) {
     texture_descriptor_set_cache_submission_ = submission_current;
-    texture_descriptor_set_cache_[0].clear();
-    texture_descriptor_set_cache_[1].clear();
-    last_texture_descriptor_set_entries_[0] = nullptr;
-    last_texture_descriptor_set_entries_[1] = nullptr;
+    // Empties both tables.
+    ++texture_descriptor_set_cache_generation_;
+    for (TextureDescriptorSetCache& cache : texture_descriptor_set_cache_) {
+      cache.image_infos.clear();
+      cache.count = 0;
+    }
+    last_texture_descriptor_set_entries_[0] = UINT32_MAX;
+    last_texture_descriptor_set_entries_[1] = UINT32_MAX;
   }
-  auto entry_matches = [&](const TextureDescriptorSetCacheEntry& entry, VkDescriptorSetLayout layout,
-                           size_t begin, size_t count) {
-    if (entry.layout != layout || entry.image_infos.size() != count) {
+  auto entry_matches = [&](uint32_t stage, const TextureDescriptorSetCacheEntry& entry,
+                           VkDescriptorSetLayout layout, size_t begin, size_t count) {
+    if (entry.layout != layout || entry.image_info_count != count) {
       return false;
     }
     const VkDescriptorImageInfo* infos = descriptor_write_image_info_.data() + begin;
+    const VkDescriptorImageInfo* entry_infos =
+        texture_descriptor_set_cache_[stage].image_infos.data() + entry.image_info_offset;
     for (size_t j = 0; j < count; ++j) {
-      if (!SameImageInfo(entry.image_infos[j], infos[j])) {
+      if (!SameImageInfo(entry_infos[j], infos[j])) {
         return false;
       }
     }
@@ -7760,10 +8136,12 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       current_graphics_descriptor_set_values_up_to_date_ &= ~set_bit;
       continue;
     }
-    const TextureDescriptorSetCacheEntry* last = last_texture_descriptor_set_entries_[i];
+    const uint32_t last_index = last_texture_descriptor_set_entries_[i];
+    const TextureDescriptorSetCacheEntry* last =
+        last_index != UINT32_MAX ? &texture_descriptor_set_cache_[i].entries[last_index] : nullptr;
     if (count && last && (current_graphics_descriptor_set_values_up_to_date_ & set_bit) &&
         last->set == current_graphics_descriptor_sets_[texture_set_indices[i]] &&
-        entry_matches(*last, texture_set_layouts[i], begin, count)) {
+        entry_matches(i, *last, texture_set_layouts[i], begin, count)) {
       // Same as the previous draw.
       ++work_stats_.texture_sets_reused;
       continue;
@@ -7775,16 +8153,18 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
     // Maybe written earlier in this submission.
     texture_set_hashes[i] =
         HashImageInfos(texture_set_layouts[i], descriptor_write_image_info_.data() + begin, count);
-    auto cached = texture_descriptor_set_cache_[i].find(texture_set_hashes[i]);
-    if (cached == texture_descriptor_set_cache_[i].end() ||
-        !entry_matches(cached->second, texture_set_layouts[i], begin, count)) {
+    const uint32_t cached = FindTextureDescriptorSetCacheEntry(i, texture_set_hashes[i]);
+    if (cached == UINT32_MAX ||
+        !entry_matches(i, texture_descriptor_set_cache_[i].entries[cached], texture_set_layouts[i],
+                       begin, count)) {
       continue;
     }
     ++work_stats_.texture_sets_reused;
-    current_graphics_descriptor_sets_[texture_set_indices[i]] = cached->second.set;
+    current_graphics_descriptor_sets_[texture_set_indices[i]] =
+        texture_descriptor_set_cache_[i].entries[cached].set;
     current_graphics_descriptor_set_values_up_to_date_ |= set_bit;
     current_graphics_descriptor_sets_bound_up_to_date_ &= ~set_bit;
-    last_texture_descriptor_set_entries_[i] = &cached->second;
+    last_texture_descriptor_set_entries_[i] = cached;
   }
 
   // Make sure new descriptor sets are bound to the command buffer.
@@ -7909,13 +8289,19 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
     }
     ++work_stats_.texture_sets_written;
     // Hash collisions just replace the older entry.
-    TextureDescriptorSetCacheEntry& entry = texture_descriptor_set_cache_[i][texture_set_hashes[i]];
+    const uint32_t index = InsertTextureDescriptorSetCacheEntry(i, texture_set_hashes[i]);
+    TextureDescriptorSetCache& cache = texture_descriptor_set_cache_[i];
+    TextureDescriptorSetCacheEntry& entry = cache.entries[index];
     entry.layout = texture_set_layouts[i];
-    entry.image_infos.assign(
+    entry.image_info_offset = uint32_t(cache.image_infos.size());
+    entry.image_info_count =
+        uint32_t(texture_set_image_info_ranges[i][1] - texture_set_image_info_ranges[i][0]);
+    cache.image_infos.insert(
+        cache.image_infos.end(),
         descriptor_write_image_info_.begin() + texture_set_image_info_ranges[i][0],
         descriptor_write_image_info_.begin() + texture_set_image_info_ranges[i][1]);
     entry.set = current_graphics_descriptor_sets_[texture_set_indices[i]];
-    last_texture_descriptor_set_entries_[i] = &entry;
+    last_texture_descriptor_set_entries_[i] = index;
   }
 
   // Bind the new descriptor sets.
@@ -7928,6 +8314,24 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
   }
   uint32_t descriptor_sets_remaining =
       descriptor_sets_needed & ~current_graphics_descriptor_sets_bound_up_to_date_;
+  static_assert(SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram == 0 &&
+                SpirvShaderTranslator::kDescriptorSetConstants == 1 &&
+                SpirvShaderTranslator::kDescriptorSetTexturesVertex == 2 &&
+                SpirvShaderTranslator::kDescriptorSetTexturesPixel == 3 &&
+                SpirvShaderTranslator::kDescriptorSetCount == 4);
+  if (n6_batch.TryBind(
+          this, descriptor_sets_needed, descriptor_sets_remaining,
+          current_graphics_descriptor_set_values_up_to_date_,
+          texture_set_layouts[0] == descriptor_set_layout_empty_, current_graphics_descriptor_sets_,
+          n3_profile, [&](uint32_t first, uint32_t count, const VkDescriptorSet* sets) {
+            ++work_stats_.descriptor_set_binds;
+            deferred_command_buffer_->CmdVkBindDescriptorSets(
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                current_guest_graphics_pipeline_layout_->GetPipelineLayout(), first, count, sets,
+                SpirvShaderTranslator::kConstantBufferCount, current_constants_dynamic_offsets_);
+          })) {
+    descriptor_sets_remaining = 0;
+  }
   uint32_t descriptor_set_index;
   while (rex::bit_scan_forward(descriptor_sets_remaining, &descriptor_set_index)) {
     uint32_t descriptor_set_mask_tzcnt =

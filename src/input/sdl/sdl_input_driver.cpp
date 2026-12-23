@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 
@@ -441,6 +442,17 @@ void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
 }
 
 void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
+  // DS4Windows exposes the same pad as a second XInput device. Match the
+  // *specific* raw path selected by the launcher, never an entire product.
+  // Leave identical second pads and other SDL devices available for P2.
+  const char* mirror = SDL_getenv("FABLE_N6_MIRROR");
+  if (mirror && *mirror) {
+    const char* path = SDL_GetGamepadPathForID(event.gdevice.which);
+    if (path && SDL_strcasestr(path, mirror)) {
+      REXLOG_INFO("[n6-coop] ignored duplicate raw controller, using DS4Windows output");
+      return;
+    }
+  }
   const auto controller = SDL_OpenGamepad(event.gdevice.which);
   if (!controller) {
     assert_always();
@@ -465,9 +477,18 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
   state.id = AllocateDeviceId();
   state.state_changed = true;  // XInput starts with packet_number = 1
   UpdateXCapabilities(state);
-  controllers_.push_back(state);
+  // If both devices are already present, the Xbox output of the first
+  // pad belongs ahead of a newly connected direct USB/Bluetooth gamepad.
+  // InputSystem preserves assigned ordinals across later hotplugs.
+  const bool first_xbox = mirror && *mirror &&
+      SDL_GetGamepadVendor(controller) == 0x045E && SDL_GetGamepadProduct(controller) == 0x028E &&
+      std::none_of(controllers_.begin(), controllers_.end(), [](const ControllerState& c) {
+        return SDL_GetGamepadVendor(c.sdl) == 0x045E && SDL_GetGamepadProduct(c.sdl) == 0x028E;
+      });
+  if (first_xbox) controllers_.insert(controllers_.begin(), state);
+  else controllers_.push_back(state);
 
-  const int ordinal = static_cast<int>(controllers_.size()) - 1;
+  const int ordinal = first_xbox ? 0 : static_cast<int>(controllers_.size()) - 1;
   SDL_SetGamepadPlayerIndex(controller, ordinal);
 
   REXLOG_INFO("SDL OnControllerDeviceAdded: connection order {}, device {}.", ordinal,

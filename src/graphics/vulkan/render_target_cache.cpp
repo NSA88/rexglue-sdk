@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -39,6 +40,8 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/ui/vulkan/util.h>
+
+#include "n6_copy.h"
 
 REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
                       "Vulkan render target implementation path")
@@ -1139,6 +1142,19 @@ void VulkanRenderTargetCache::EndSubmission() {
   if (transfer_vertex_buffer_pool_) {
     transfer_vertex_buffer_pool_->FlushWrites();
   }
+  if (auto* stats = n6_copy::Measure()) {
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    static thread_local auto last_report = now;
+    if (now - last_report >= std::chrono::seconds(5)) {
+      last_report = now;
+      REXGPU_INFO("[n6-copy] enabled={} dispatches={} dispatches_saved={} binds_saved={} "
+                  "pushes_saved={} plans_saved={} upload_bytes={} upload_bytes_saved={}",
+                  int(n6_copy::Enabled()), stats->dispatches, stats->dispatches_saved,
+                  stats->binds_saved, stats->pushes_saved, stats->plans_saved,
+                  stats->upload_bytes, stats->upload_bytes_saved);
+    }
+  }
 }
 
 bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
@@ -1329,15 +1345,16 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
             (tile_offset / edram_info.pitch_tiles) * tile_height_pixels +
             (uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8)
              << xenos::kResolveAlignmentPixelsLog2);
+        const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
         bool only_dependents = false;
         if (source_x + width <= rt_key.GetWidth() &&
             source_y + height <=
                 GetRenderTargetHeight(rt_key.pitch_tiles_at_32bpp, rt_key.msaa_samples) &&
-            texture_cache.PrepareDirectResolve(resolve_info, width, height, only_dependents)) {
+            texture_cache.PrepareDirectResolve(resolve_info, width, height, only_dependents,
+                                               !memory_copy_required && skip_mode > 0)) {
           direct_source = &vulkan_rt;
           direct_source_x = int32_t(source_x);
           direct_source_y = int32_t(source_y);
-          const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
           direct_skip_memory =
               !memory_copy_required && (skip_mode >= 2 || (skip_mode == 1 && only_dependents));
           direct_invalidate_others = direct_skip_memory && !only_dependents;
@@ -1442,19 +1459,20 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           if (tile_merge_second_resolve) {
             source_y += tile_merge_.first_tile_height;
           }
+          const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
           bool only_dependents = false;
           if (source_x + width <= rt_key.GetWidth() &&
               source_y + height <=
                   GetRenderTargetHeight(rt_key.pitch_tiles_at_32bpp, rt_key.msaa_samples) &&
               width <= kDirectConvertImageSize && height <= kDirectConvertImageSize &&
-              texture_cache.PrepareDirectResolve(resolve_info, width, height, only_dependents)) {
+              texture_cache.PrepareDirectResolve(resolve_info, width, height, only_dependents,
+                                                 !memory_copy_required && skip_mode > 0)) {
             direct_source = &vulkan_rt;
             direct_source_x = int32_t(source_x);
             direct_source_y = int32_t(source_y);
             direct_convert_mode = mode;
             direct_convert_width = width;
             direct_convert_height = height;
-            const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
             direct_skip_memory =
                 !memory_copy_required && (skip_mode >= 2 || (skip_mode == 1 && only_dependents));
             direct_invalidate_others = direct_skip_memory && !only_dependents;
@@ -6387,14 +6405,25 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       transfer_scissor.extent = transfer_framebuffer->host_extent;
       command_processor_.SetScissor(transfer_scissor);
 
+      const bool n6_enabled = n6_copy::Enabled();
+      auto* n6_stats = n6_copy::Measure();
+      // This cache lives only for this destination, viewport, cutout and submission.
+      // Depth and stencil may draw the same mesh from different sources. The
+      // vertex shader takes only XY, never data from the actual source images.
+      VkBuffer previous_mesh = VK_NULL_HANDLE;
+      VkDeviceSize previous_offset = 0;
+      uint32_t previous_start = 0, previous_end = 0;
       for (auto it = current_transfer_invocations_.cbegin();
            it != current_transfer_invocations_.cend(); ++it) {
         const TransferInvocation& transfer_invocation_first = *it;
         // Will be merging transfers from the same source into one mesh.
         auto it_merged_first = it, it_merged_last = it;
-        uint32_t transfer_rectangle_count = transfer_invocation_first.transfer.GetRectangles(
+        // Save the first range while counting. Extra ranges use the ordinary path.
+        Transfer::Rectangle first_rectangles[Transfer::kMaxRectanglesWithCutout];
+        const uint32_t first_count = transfer_invocation_first.transfer.GetRectangles(
             dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-            nullptr, resolve_clear_rectangle);
+            n6_enabled ? first_rectangles : nullptr, resolve_clear_rectangle);
+        uint32_t transfer_rectangle_count = first_count;
         for (auto it_merge = std::next(it_merged_first);
              it_merge != current_transfer_invocations_.cend(); ++it_merge) {
           if (!transfer_invocation_first.CanBeMergedIntoOneDraw(*it_merge)) {
@@ -6430,57 +6459,82 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
         uint32_t transfer_vertex_count = 6 * transfer_rectangle_count;
         VkBuffer transfer_vertex_buffer;
         VkDeviceSize transfer_vertex_buffer_offset;
-        float* transfer_rectangle_write_ptr =
-            reinterpret_cast<float*>(transfer_vertex_buffer_pool_->Request(
-                current_submission, sizeof(float) * 2 * transfer_vertex_count, sizeof(float),
-                transfer_vertex_buffer, transfer_vertex_buffer_offset));
-        if (!transfer_rectangle_write_ptr) {
-          continue;
-        }
-        for (auto it_merged = it_merged_first; it_merged <= it_merged_last; ++it_merged) {
-          Transfer::Rectangle transfer_invocation_rectangles[Transfer::kMaxRectanglesWithCutout];
-          uint32_t transfer_invocation_rectangle_count = it_merged->transfer.GetRectangles(
-              dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-              transfer_invocation_rectangles, resolve_clear_rectangle);
-          assert_not_zero(transfer_invocation_rectangle_count);
-          for (uint32_t j = 0; j < transfer_invocation_rectangle_count; ++j) {
-            const Transfer::Rectangle& transfer_rectangle = transfer_invocation_rectangles[j];
-            float transfer_rectangle_x0 = -1.0f + transfer_rectangle.x_pixels * pixels_to_ndc_x;
-            float transfer_rectangle_y0 = -1.0f + transfer_rectangle.y_pixels * pixels_to_ndc_y;
-            float transfer_rectangle_x1 =
-                transfer_rectangle_x0 + transfer_rectangle.width_pixels * pixels_to_ndc_x;
-            float transfer_rectangle_y1 =
-                transfer_rectangle_y0 + transfer_rectangle.height_pixels * pixels_to_ndc_y;
-            // O-*
-            // |/
-            // *
-            *(transfer_rectangle_write_ptr++) = transfer_rectangle_x0;
-            *(transfer_rectangle_write_ptr++) = transfer_rectangle_y0;
-            // *-*
-            // |/
-            // O
-            *(transfer_rectangle_write_ptr++) = transfer_rectangle_x0;
-            *(transfer_rectangle_write_ptr++) = transfer_rectangle_y1;
-            // *-O
-            // |/
-            // *
-            *(transfer_rectangle_write_ptr++) = transfer_rectangle_x1;
-            *(transfer_rectangle_write_ptr++) = transfer_rectangle_y0;
-            //   O
-            //  /|
-            // *-*
-            *(transfer_rectangle_write_ptr++) = transfer_rectangle_x1;
-            *(transfer_rectangle_write_ptr++) = transfer_rectangle_y0;
-            //   *
-            //  /|
-            // O-*
-            *(transfer_rectangle_write_ptr++) = transfer_rectangle_x0;
-            *(transfer_rectangle_write_ptr++) = transfer_rectangle_y1;
-            //   *
-            //  /|
-            // *-O
-            *(transfer_rectangle_write_ptr++) = transfer_rectangle_x1;
-            *(transfer_rectangle_write_ptr++) = transfer_rectangle_y1;
+        const bool single = n6_enabled && it_merged_first == it_merged_last;
+        const size_t upload_bytes = sizeof(float) * 2 * transfer_vertex_count;
+        if (single && previous_mesh && previous_start == it->transfer.start_tiles &&
+            previous_end == it->transfer.end_tiles) {
+          transfer_vertex_buffer = previous_mesh;
+          transfer_vertex_buffer_offset = previous_offset;
+          if (n6_stats) {
+            ++n6_stats->plans_saved;
+            n6_stats->upload_bytes_saved += upload_bytes;
+          }
+        } else {
+          float* transfer_rectangle_write_ptr =
+              reinterpret_cast<float*>(transfer_vertex_buffer_pool_->Request(
+                  current_submission, upload_bytes, sizeof(float), transfer_vertex_buffer,
+                  transfer_vertex_buffer_offset));
+          if (!transfer_rectangle_write_ptr) {
+            continue;
+          }
+          if (n6_stats) {
+            n6_stats->upload_bytes += upload_bytes;
+            n6_stats->plans_saved += uint32_t(n6_enabled);
+          }
+          for (auto it_merged = it_merged_first; it_merged <= it_merged_last; ++it_merged) {
+            Transfer::Rectangle* transfer_invocation_rectangles = first_rectangles;
+            uint32_t transfer_invocation_rectangle_count = first_count;
+            if (!n6_enabled || it_merged != it_merged_first) {
+              transfer_invocation_rectangle_count = it_merged->transfer.GetRectangles(
+                  dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
+                  transfer_invocation_rectangles, resolve_clear_rectangle);
+            }
+            assert_not_zero(transfer_invocation_rectangle_count);
+            for (uint32_t j = 0; j < transfer_invocation_rectangle_count; ++j) {
+              const Transfer::Rectangle& transfer_rectangle = transfer_invocation_rectangles[j];
+              float transfer_rectangle_x0 = -1.0f + transfer_rectangle.x_pixels * pixels_to_ndc_x;
+              float transfer_rectangle_y0 = -1.0f + transfer_rectangle.y_pixels * pixels_to_ndc_y;
+              float transfer_rectangle_x1 =
+                  transfer_rectangle_x0 + transfer_rectangle.width_pixels * pixels_to_ndc_x;
+              float transfer_rectangle_y1 =
+                  transfer_rectangle_y0 + transfer_rectangle.height_pixels * pixels_to_ndc_y;
+              // O-*
+              // |/
+              // *
+              *(transfer_rectangle_write_ptr++) = transfer_rectangle_x0;
+              *(transfer_rectangle_write_ptr++) = transfer_rectangle_y0;
+              // *-*
+              // |/
+              // O
+              *(transfer_rectangle_write_ptr++) = transfer_rectangle_x0;
+              *(transfer_rectangle_write_ptr++) = transfer_rectangle_y1;
+              // *-O
+              // |/
+              // *
+              *(transfer_rectangle_write_ptr++) = transfer_rectangle_x1;
+              *(transfer_rectangle_write_ptr++) = transfer_rectangle_y0;
+              //   O
+              //  /|
+              // *-*
+              *(transfer_rectangle_write_ptr++) = transfer_rectangle_x1;
+              *(transfer_rectangle_write_ptr++) = transfer_rectangle_y0;
+              //   *
+              //  /|
+              // O-*
+              *(transfer_rectangle_write_ptr++) = transfer_rectangle_x0;
+              *(transfer_rectangle_write_ptr++) = transfer_rectangle_y1;
+              //   *
+              //  /|
+              // *-O
+              *(transfer_rectangle_write_ptr++) = transfer_rectangle_x1;
+              *(transfer_rectangle_write_ptr++) = transfer_rectangle_y1;
+            }
+          }
+          if (single && need_stencil_bit_draws) {
+            previous_mesh = transfer_vertex_buffer;
+            previous_offset = transfer_vertex_buffer_offset;
+            previous_start = it->transfer.start_tiles;
+            previous_end = it->transfer.end_tiles;
           }
         }
         command_buffer.CmdVkBindVertexBuffers(0, 1, &transfer_vertex_buffer,
@@ -7437,6 +7491,15 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
   DumpOffsets last_offsets;
   bool pitches_bound = false, offsets_bound = false;
   bool all_pipelines_available = true;
+  const bool n6_enabled = n6_copy::Enabled();
+  auto* n6_stats = n6_copy::Measure();
+  static_assert(kDumpDescriptorSetEdram == 0 && kDumpDescriptorSetSource == 1 &&
+                kDumpDescriptorSetCount == 2);
+  static_assert(kDumpPushConstantPitches == 0 && kDumpPushConstantOffsets == 1 &&
+                kDumpPushConstantCount == 2);
+  static_assert((xenos::kEdramTileWidthSamples / 2) % kDumpSamplesPerGroupX == 0 &&
+                xenos::kEdramTileHeightSamples % kDumpSamplesPerGroupY == 0);
+  static_assert(xenos::kEdramTileCount == (1u << xenos::kEdramBaseTilesBits));
   for (const DumpInvocation& invocation : dump_invocations_) {
     const ResolveCopyDumpRectangle& rectangle = invocation.rectangle;
     auto& vulkan_rt = *static_cast<VulkanRenderTarget*>(rectangle.render_target);
@@ -7454,14 +7517,21 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
 
     // Only need to bind the EDRAM buffer once (relying on pipeline layout
     // compatibility).
+    VkDescriptorSet source_descriptor_set = vulkan_rt.GetDescriptorSetTransferSource();
     if (!edram_buffer_bound) {
       edram_buffer_bound = true;
-      command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
-                                             kDumpDescriptorSetEdram, 1,
-                                             &edram_storage_buffer_descriptor_set_, 0, nullptr);
+      if (n6_enabled && source_descriptor_set != VK_NULL_HANDLE) {
+        const VkDescriptorSet sets[] = {edram_storage_buffer_descriptor_set_, source_descriptor_set};
+        command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
+                                               0, kDumpDescriptorSetCount, sets, 0, nullptr);
+        last_source_descriptor_set = source_descriptor_set;
+        if (n6_stats) ++n6_stats->binds_saved;
+      } else {
+        command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
+                                               kDumpDescriptorSetEdram, 1,
+                                               &edram_storage_buffer_descriptor_set_, 0, nullptr);
+      }
     }
-
-    VkDescriptorSet source_descriptor_set = vulkan_rt.GetDescriptorSetTransferSource();
     if (last_source_descriptor_set != source_descriptor_set) {
       last_source_descriptor_set = source_descriptor_set;
       command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
@@ -7476,13 +7546,6 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
       last_pitches = pitches;
       pitches_bound = false;
     }
-    if (!pitches_bound) {
-      pitches_bound = true;
-      command_buffer.CmdVkPushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                                        sizeof(uint32_t) * kDumpPushConstantPitches,
-                                        sizeof(last_pitches), &last_pitches);
-    }
-
     DumpOffsets offsets;
     offsets.source_base_tiles = rt_key.base_tiles;
     // The second tile of a merged frame: its rows are in the render target
@@ -7491,6 +7554,27 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
         rt_key == dump_source_shift_key_ ? dump_source_shift_tiles_ : 0;
     ResolveCopyDumpRectangle::Dispatch dispatches[ResolveCopyDumpRectangle::kMaxDispatches];
     uint32_t dispatch_count = rectangle.GetDispatches(dump_pitch, dump_row_length_used, dispatches);
+    if (n6_stats) n6_stats->dispatches += dispatch_count;
+    if (n6_enabled && dispatch_count > 1 && pitches.dest_pitch == dump_pitch) {
+      const uint32_t groups_x = draw_resolution_scale_x() *
+          (xenos::kEdramTileWidthSamples >> uint32_t(rt_key.Is64bpp())) / kDumpSamplesPerGroupX;
+      const uint32_t combined = n6_copy::Combine(dispatches, dispatch_count, dump_pitch, dump_base,
+                                               source_shift_tiles, groups_x, xenos::kEdramTileCount);
+      if (n6_stats) {
+        n6_stats->dispatches_saved += dispatch_count - combined;
+        n6_stats->dispatches -= dispatch_count - combined;
+      }
+      dispatch_count = combined;
+    }
+    // A changed pair occupies one contiguous eight-byte compute range. If
+    // offsets are already current, retain the pitch-only update.
+    if (!pitches_bound && (!n6_enabled || offsets_bound || !dispatch_count)) {
+      pitches_bound = true;
+      command_buffer.CmdVkPushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                        sizeof(uint32_t) * kDumpPushConstantPitches,
+                                        sizeof(last_pitches), &last_pitches);
+    }
+
     for (uint32_t i = 0; i < dispatch_count; ++i) {
       const ResolveCopyDumpRectangle::Dispatch& dispatch = dispatches[i];
       offsets.dispatch_first_tile = dump_base + dispatch.offset;
@@ -7521,6 +7605,14 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
       if (last_offsets != offsets) {
         last_offsets = offsets;
         offsets_bound = false;
+      }
+      if (!pitches_bound) {
+        // The only deferred pitch is the first one, with offsets still unbound.
+        const uint32_t constants[] = {last_pitches.pitches, last_offsets.offsets};
+        command_buffer.CmdVkPushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                          sizeof(constants), constants);
+        pitches_bound = offsets_bound = true;
+        if (n6_stats) ++n6_stats->pushes_saved;
       }
       if (!offsets_bound) {
         offsets_bound = true;

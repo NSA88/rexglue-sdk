@@ -23,6 +23,19 @@
 #include <rex/input/state_merge.h>
 #include <rex/input/xinput/xinput_input_driver.h>
 #include <rex/logging.h>
+#include <rex/ui/virtual_key.h>
+#include <rex/ui/window.h>
+#include "../n1_vblank.h"
+#include "n6_join.h"
+#if REX_PLATFORM_WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput")
     .allowed({"sdl", "xinput"});
@@ -39,7 +52,15 @@ constexpr uint32_t kSyntheticOrdinal = UINT32_MAX;
 
 }  // namespace
 
-InputSystem::InputSystem(rex::ui::Window* window) : window_(window) {}
+InputSystem::InputSystem(rex::ui::Window* window) : window_(window) {
+#if REX_PLATFORM_WIN32
+  if (n1_vblank::Enabled("FABLE_N6_F6")) {
+    n6_join_ = std::make_unique<N6Join>();
+    n6_join_->mixed = n1_vblank::Enabled("FABLE_N7_PADS");
+    REXLOG_INFO("[n6-coop] P2 join on F6, physical P2 Start disabled");
+  }
+#endif
+}
 
 InputSystem::~InputSystem() = default;
 
@@ -169,6 +190,13 @@ void InputSystem::RefreshDevices() {
 
   if (changed && assignment_) {
     assignment_->OnDevicesChanged(devices_);
+    if (n6_join_) {
+      // Keyboard routing can change the enumerated set while P2 is
+      // already in game. Only a genuinely empty P2 route disconnects it.
+      n6_join_->Update(n6_join_->mixed && n6_join_->active, false, false, 0);
+      REXLOG_INFO("[n6-coop] gamepads={}", std::count_if(devices_.begin(), devices_.end(),
+                  [](const DeviceInfo& device) { return !device.synthetic; }));
+    }
   }
 }
 
@@ -252,10 +280,34 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
     }
   }
 
+#if REX_PLATFORM_WIN32
+  if (user_index == 1 && n6_join_ && out_state) {
+    // N7's assignment policy verifies P1 and P2 separately. A keyboard
+    // slot and a combined keyboard/pad slot are valid join sources too.
+    const auto* second = any && ids.size() == 1 ? DeviceInfoFor(ids.front()) : nullptr;
+    const bool ready = n6_join_->mixed ? any :
+        (second && !second->synthetic && second->ordinal == 1 &&
+         std::any_of(devices_.begin(), devices_.end(),
+                     [](const DeviceInfo& d) { return !d.synthetic && d.ordinal == 0; }));
+    HWND foreground = ready ? ::GetForegroundWindow() : nullptr;
+    HWND game = window_ ? static_cast<HWND>(window_->GetNativeWindowHandle()) : nullptr;
+    DWORD pid = 0;
+    if (foreground) ::GetWindowThreadProcessId(foreground, &pid);
+    const bool focused = ready && pid == ::GetCurrentProcessId() &&
+        (!game || foreground == ::GetAncestor(game, GA_ROOT));
+    const bool down = focused && (::GetAsyncKeyState(VK_F6) & 0x8000);
+    if (n6_join_->Update(ready, focused, down, ::GetTickCount64())) {
+      REXLOG_INFO("[n6-coop] F6 -> guest P2 join pulse");
+    }
+    if (any) n6_join_->Filter(merged, X_INPUT_GAMEPAD_START);
+  }
+#endif
   if (!any) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
   if (out_state) {
+    if (user_index < 2 && n6_join_ && n6_join_->mixed)
+      n6_join_->packets[user_index].Merge(merged);
     *out_state = merged;
   }
   return X_ERROR_SUCCESS;
@@ -329,6 +381,11 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
     }
     X_RESULT result = driver->GetDeviceKeystroke(id, flags, out_keystroke);
     if (result == X_ERROR_SUCCESS) {
+      if (user_index == 1 && n6_join_ &&
+          (!n6_join_->active || uint16_t(out_keystroke->virtual_key) ==
+              static_cast<uint16_t>(ui::VirtualKey::kXInputPadStart))) {
+        return X_ERROR_EMPTY;
+      }
       out_keystroke->user_index = static_cast<uint8_t>(user_index);
       return result;
     }

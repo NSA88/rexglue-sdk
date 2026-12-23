@@ -20,10 +20,7 @@ namespace rex::thread {
 // =============================================================================
 
 uint32_t logical_processor_count() {
-  static uint32_t value = 0;
-  if (!value) {
-    value = std::thread::hardware_concurrency();
-  }
+  static const uint32_t value = std::thread::hardware_concurrency();
   return value;
 }
 

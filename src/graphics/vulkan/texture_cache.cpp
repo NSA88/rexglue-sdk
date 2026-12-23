@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdlib>
+#include <fmt/format.h>
 #include <cstring>
 #include <utility>
 
@@ -35,9 +37,29 @@
 #include <rex/ui/vulkan/ui_samplers.h>
 #include <rex/ui/vulkan/util.h>
 
+REXCVAR_DECLARE(bool, log_guest_fps);
 REXCVAR_DEFINE_BOOL(non_seamless_cube_map, false, "GPU", "Use non-seamless cube map sampling");
 
 namespace rex::graphics::vulkan {
+namespace {
+bool N1FilterWatches() {
+  static const bool enabled = [] {
+    const char* off = std::getenv("FABLE_N1_NO_RESOLVE");
+    return !off || std::strcmp(off, "1") != 0;
+  }();
+  return enabled;
+}
+struct N1ResolveStats {
+  uint64_t matches = 0, skipped = 0;
+};
+thread_local N1ResolveStats n1_resolve_stats;
+}  // namespace
+
+std::string TakeN1ResolveReport() {
+  const auto stats = std::exchange(n1_resolve_stats, N1ResolveStats{});
+  return fmt::format("\n[n1-resolve] enabled={} matches={} watch_skips={}",
+                     int(N1FilterWatches()), stats.matches, stats.skipped);
+}
 
 // Generated with `xb buildshaders`.
 namespace shaders {
@@ -563,6 +585,7 @@ void VulkanTextureCache::RequestTextures(uint32_t used_texture_mask) {
   }
 
   TextureCache::RequestTextures(used_texture_mask);
+  if (!used_texture_mask) return;
 
   // Fetches that get the null texture (shown black or transparent).
   {
@@ -711,7 +734,7 @@ void VulkanTextureCache::GetDirectResolveLevels(
 
 bool VulkanTextureCache::PrepareDirectResolve(const draw_util::ResolveInfo& resolve_info,
                                               uint32_t width, uint32_t height,
-                                              bool& only_dependents_out) {
+                                              bool& only_dependents_out, bool check_dependents) {
   direct_resolve_targets_.clear();
   only_dependents_out = false;
   if (IsDrawResolutionScaled() || !width || !height) {
@@ -836,6 +859,16 @@ bool VulkanTextureCache::PrepareDirectResolve(const draw_util::ResolveInfo& reso
     return false;
   }
   direct_resolve_rb_swap_ = rb_swap;
+  // Only the decision to omit a guest memory write needs a snapshot of
+  // watchers. Do not acquire the global lock when the write is mandatory.
+  const bool skip_watch_scan = !check_dependents && N1FilterWatches();
+  if (REXCVAR_GET(log_guest_fps)) {
+    ++n1_resolve_stats.matches;
+    n1_resolve_stats.skipped += uint64_t(skip_watch_scan);
+  }
+  if (skip_watch_scan) {
+    return true;  // Targets are still committed. only_dependents_out stays false.
+  }
   // Anything else holding data loaded from this memory needs the memory
   // written (which makes it reload).
   bool only_dependents = GetTexturesWatchingRange(resolve_info.copy_dest_extent_start,

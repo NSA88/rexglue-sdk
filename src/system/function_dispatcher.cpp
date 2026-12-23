@@ -13,7 +13,11 @@
  *              role as a function dispatch table rather than a CPU emulator.
  */
 
+#include "../n1_vblank.h"
+
+#include <algorithm>
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
 #include <rex/perf/counter.h>
@@ -26,6 +30,59 @@
 namespace rex::runtime {
 
 namespace {
+
+// The GPU plugin owns log_guest_fps. Sample the runtime registry occasionally
+// before taking the global lock, without importing a plugin symbol.
+bool MeasureInterrupts() {
+  static const bool force = n1_vblank::Enabled("FABLE_N1_PROFILE");
+  if (force) {
+    return true;
+  }
+  thread_local uint8_t sample = 0;
+  thread_local bool enabled = false;
+  if (sample++ == 0) {
+    enabled = cvar::Query<bool>("log_guest_fps");
+  }
+  return enabled;
+}
+
+struct InterruptWindow {
+  using Clock = n1_vblank::Clock;
+  Clock::time_point start{};
+  uint64_t calls = 0, waits_over_ms = 0, holds_over_ms = 0;
+  double wait_ms = 0, hold_ms = 0, max_wait_ms = 0, max_hold_ms = 0;
+
+  void Add(bool vblank, Clock::time_point before, Clock::time_point acquired,
+           Clock::time_point releasing) {
+    if (!calls++) {
+      start = before;
+    }
+    const double wait = n1_vblank::Milliseconds(acquired - before);
+    const double hold = n1_vblank::Milliseconds(releasing - acquired);
+    wait_ms += wait;
+    hold_ms += hold;
+    max_wait_ms = std::max(wait, max_wait_ms);
+    max_hold_ms = std::max(hold, max_hold_ms);
+    waits_over_ms += wait >= 1.0;
+    holds_over_ms += hold >= 1.0;
+    if (releasing - start >= std::chrono::seconds(5)) {
+      REXLOG_INFO("[n1-irq] source={} window_ms={:.1f} calls={} wait_ms={:.3f} "
+                  "wait_max_ms={:.3f} wait_ge1ms={} hold_ms={:.3f} hold_max_ms={:.3f} "
+                  "hold_ge1ms={}",
+                  vblank ? "vblank" : "other", n1_vblank::Milliseconds(releasing - start),
+                  calls, wait_ms, max_wait_ms, waits_over_ms, hold_ms, max_hold_ms, holds_over_ms);
+      *this = {};
+    }
+  }
+};
+
+// Recursive dispatch is already included in the outer hold duration. Do
+// not reenter either the cvar registry or the logger from a nested callback.
+struct InterruptDepth {
+  static inline thread_local unsigned depth = 0;
+  InterruptDepth() { ++depth; }
+  ~InterruptDepth() { --depth; }
+};
 
 FunctionDispatcher* GetBoundFunctionDispatcher() {
   Runtime* runtime = Runtime::instance();
@@ -144,8 +201,13 @@ uint64_t FunctionDispatcher::ExecuteInterrupt(ThreadState* thread_state, uint32_
   SCOPE_profile_cpu_f("cpu");
   PROFILE_INTERRUPT_DISPATCHED();
 
-  // Hold the global lock during interrupt dispatch.
+  InterruptDepth scope;
+  const bool measure = scope.depth == 1 && MeasureInterrupts();
+  const bool vblank = arg_count > 0 && args[0] == 0;
+  using Clock = n1_vblank::Clock;
+  const auto before = measure ? Clock::now() : Clock::time_point{};
   auto global_lock = global_critical_region_.Acquire();
+  const auto acquired = measure ? Clock::now() : Clock::time_point{};
 
   auto* ctx = thread_state->context();
   assert_true(arg_count <= 5);
@@ -167,14 +229,18 @@ uint64_t FunctionDispatcher::ExecuteInterrupt(ThreadState* thread_state, uint32_
   uint32_t old_tls_ptr = memory::load_and_swap<uint32_t>(pcr_address);
   memory::store_and_swap<uint32_t>(pcr_address, 0);
 
-  if (!Execute(thread_state, address)) {
-    return 0xDEADBABE;
-  }
-
-  // Restore TLS ptr.
+  const bool executed = Execute(thread_state, address);
+  // Restore the caller's TLS even when the callback could not be dispatched.
   memory::store_and_swap<uint32_t>(pcr_address, old_tls_ptr);
+  const uint64_t result = executed ? ctx->r3.u64 : 0xDEADBABE;
 
-  return ctx->r3.u64;
+  if (measure) {
+    const auto releasing = Clock::now();
+    global_lock.unlock();
+    thread_local InterruptWindow windows[2];
+    windows[vblank ? 0 : 1].Add(vblank, before, acquired, releasing);
+  }
+  return result;
 }
 
 // rexglue function table management

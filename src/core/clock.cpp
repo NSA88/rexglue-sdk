@@ -77,8 +77,11 @@ uint64_t UpdateGuestClock() {
     uint64_t host_tick_delta =
         host_tick_count > last_host_tick_count_ ? host_tick_count - last_host_tick_count_ : 0;
     last_host_tick_count_ = host_tick_count;
-    uint64_t guest_tick_delta =
-        host_tick_delta * guest_tick_ratio_.first / guest_tick_ratio_.second;
+    // A reduced ratio with denominator 1 needs only the original unsigned
+    // product. Keep the general path for other host clocks and time scales.
+    const uint64_t product = host_tick_delta * guest_tick_ratio_.first;
+    const uint64_t guest_tick_delta =
+        guest_tick_ratio_.second == 1 ? product : product / guest_tick_ratio_.second;
     last_guest_tick_count_ += guest_tick_delta;
     return last_guest_tick_count_;
   } else {
@@ -96,6 +99,10 @@ inline uint64_t QueryGuestSystemTimeOffset() {
 
   auto guest_tick_count = UpdateGuestClock();
 
+  // At the normal 50 MHz guest frequency the reduced FILETIME ratio is 1/5.
+  if (guest_tick_frequency_ == 50000000) {
+    return guest_tick_count / 5;
+  }
   uint64_t numerator = 10000000;  // 100ns/10MHz resolution
   uint64_t denominator = guest_tick_frequency_;
   reduce_fraction(numerator, denominator);
@@ -196,6 +203,10 @@ uint32_t Clock::ScaleGuestDurationMillis(uint32_t guest_ms) {
     return max;
   } else if (!guest_ms) {
     return 0;
+  }
+  // Every uint32_t millisecond value is exactly representable in double.
+  if (guest_time_scalar_ == 1.0) {
+    return guest_ms;
   }
   // Guest time runs guest_time_scalar_ times as fast as host time, so a guest
   // duration takes 1/scalar of it on the host.

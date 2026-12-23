@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 
 #include <fmt/format.h>
 
@@ -682,7 +683,11 @@ void XThread::UnlockApc(bool queue_delivery) {
   if (needs_apc && queue_delivery) {
     // Match Edge/Canary behavior: callback is only a wakeup hint.
     // User APC execution happens on alertable wait return paths.
+#if REX_PLATFORM_WIN32
+    thread_->QueueUserCallback({});
+#else
     thread_->QueueUserCallback([]() {});
+#endif
   }
 }
 
@@ -714,7 +719,11 @@ void XThread::EnqueueApc(uint32_t normal_routine, uint32_t normal_context, uint3
   }
   // Match Edge/Canary behavior: callback is only a wakeup hint.
   // APCs are delivered via alertable wait handling.
-  thread_->QueueUserCallback([]() {});
+#if REX_PLATFORM_WIN32
+    thread_->QueueUserCallback({});
+#else
+    thread_->QueueUserCallback([]() {});
+#endif
 }
 
 void XThread::DeliverAPCs() {
@@ -899,7 +908,11 @@ void XThread::SetActiveCpu(uint8_t cpu_index) {
       thread_->set_affinity_mask(uint64_t(1) << cpu_index);
     }
   } else {
-    REXSYS_WARN("Too few processor cores - scheduling will be wonky");
+    // Guest threads can change affinity repeatedly, but the host limitation is constant.
+    static std::once_flag low_core_warning;
+    std::call_once(low_core_warning, [] {
+      REXSYS_WARN("Too few processor cores - scheduling will be wonky");
+    });
   }
 }
 

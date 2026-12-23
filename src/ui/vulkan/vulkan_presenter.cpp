@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -45,6 +46,10 @@
 #if REX_PLATFORM_MAC
 #include <rex/ui/surface_mac.h>
 #endif
+
+REXCVAR_DEFINE_BOOL(fable_fresh_present, true, "UI/Vulkan",
+                    "At paired 30 or 60 FPS caps, present newly rendered Fable II frames once")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(present_render_pass_clear, true, "UI/Presenter",
                     "Clear render pass during presentation");
@@ -1426,6 +1431,8 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
 }
 
 VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
+  presented_guest_submission = 0;
+  guest_presented_at_ms = 0;
   if (swapchain != VK_NULL_HANDLE) {
     submission_tracker.AwaitAllSubmissionsCompletion();
   }
@@ -1539,7 +1546,32 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   // presented, so skipping the present after the acquire leaks one image per
   // suppressed paint, until every acquire fails and the window stops updating.
   const bool vsync_gate_allows = VsyncPresentGateAllows();
-  if (!vsync_gate_allows || !HostFrameLimitAllows() || !GuestVblankPaceAllows()) {
+  bool output_allowed = HostFrameLimitAllows();
+  const auto paint_ms = [] {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+  };
+  // Fable II already limits its guest swaps. The second clock can discard
+  // fresh frames arriving a fraction before its cutoff. Base the
+  // decision on the published image, not the pre-publication FPS counter.
+  const int32_t guest_limit = rex::cvar::Query<int32_t>("frame_limit");
+  const bool fresh_mode = vsync_gate_allows && REXCVAR_GET(fable_fresh_present) &&
+      !rex::cvar::Query<bool>("vsync") && (guest_limit == 30 || guest_limit == 60) &&
+      rex::cvar::Query<int32_t>("host_frame_limit") == guest_limit &&
+      !rex::cvar::Query<bool>("pace_to_guest_vblank");
+  if (fresh_mode) {
+    uint32_t slot = UINT32_MAX;
+    auto read_lock = ConsumeGuestOutput(slot, nullptr, nullptr);
+    if (slot != UINT32_MAX && guest_output_images_[slot].ever_successfully_refreshed) {
+      const uint64_t ready = guest_output_images_[slot].last_refresher_submission;
+      if (ready && ready != paint_context_.presented_guest_submission) {
+        output_allowed = true;
+      } else if (ready && paint_ms() - paint_context_.guest_presented_at_ms < 100) {
+        output_allowed = false;
+      }
+    }
+  }
+  if (!vsync_gate_allows || !output_allowed || !GuestVblankPaceAllows()) {
     // The UI drawers that would have requested the next paint don't run this
     // time. Keep the continuous UI repaint going only for the vsync gate (the
     // next host vblank lets it through); a pacer-suppressed paint is requested
@@ -1657,6 +1689,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
 
   GuestOutputProperties guest_output_properties;
   GuestOutputPaintConfig guest_output_paint_config;
+  uint64_t actual_submission = 0;
   std::shared_ptr<GuestOutputImage> guest_output_image;
   {
     uint32_t guest_output_mailbox_index;
@@ -1671,6 +1704,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       // actually drawn into the image at least once.
       if (guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed) {
         guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
+        actual_submission = guest_output_images_[guest_output_mailbox_index].last_refresher_submission;
       }
     }
     // Incremented the reference count of the guest output image - safe to leave
@@ -2284,6 +2318,12 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   if (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR) {
     VsyncPresentGateNotePresent();
     HostFrameLimitNotePresent();
+    // Only successful presents consume a frame. A swapchain rebuild resets
+    // both fields. After 100 ms without new content, normal UI paints resume.
+    if (actual_submission != paint_context_.presented_guest_submission) {
+      paint_context_.presented_guest_submission = actual_submission;
+      paint_context_.guest_presented_at_ms = paint_ms();
+    }
   }
   switch (present_result) {
     case VK_SUCCESS:

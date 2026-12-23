@@ -10,6 +10,8 @@
  */
 
 #include <algorithm>
+#include <array>
+#include <span>
 #include <cstring>
 #include <utility>
 
@@ -157,6 +159,29 @@ bool SharedMemory::IsRangeGpuWritten(uint32_t start, uint32_t length) const {
     }
   }
   return false;
+}
+
+bool SharedMemory::IsRangeValid(uint32_t start, uint32_t length) {
+  if (!length || start >= kBufferSize) {
+    return true;
+  }
+  length = std::min(length, kBufferSize - start);
+  const uint32_t page_first = start >> page_size_log2_;
+  const uint32_t page_last = (start + length - 1) >> page_size_log2_;
+  auto global_lock = global_critical_region_.Acquire();
+  for (uint32_t i = page_first >> 6; i <= page_last >> 6; ++i) {
+    uint64_t needed = UINT64_MAX;
+    if (i == page_first >> 6) {
+      needed &= ~((uint64_t(1) << (page_first & 63)) - 1);
+    }
+    if (i == page_last >> 6 && (page_last & 63) != 63) {
+      needed &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+    }
+    if ((system_page_flags_valid_[i] & needed) != needed) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool SharedMemory::GetRangeContentHash(uint32_t start, uint32_t length,
@@ -543,9 +568,15 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
     }
   }
 
-  // Some texture or buffer is empty, for example - safe to draw in this case.
-  std::vector<std::pair<uint32_t, uint32_t>> merged_ranges;
-  merged_ranges.reserve(count);
+  // Fable2RE avoids per-upload range allocations. Keep scratch storage
+  // local here so nested requests and separate renderer instances never alias.
+  // Single uploads and small batches fit entirely on the stack.
+  using UploadRange = std::pair<uint32_t, uint32_t>;
+  std::array<UploadRange, 8> local;
+  std::vector<UploadRange> large;
+  if (count > local.size()) large.resize(count);
+  std::span<UploadRange> merged_ranges(count > local.size() ? large.data() : local.data(), count);
+  size_t used = 0;
   for (size_t i = 0; i < count; ++i) {
     uint32_t start = ranges[i].first;
     uint32_t length = ranges[i].second;
@@ -555,8 +586,9 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
     if (start > kBufferSize || (kBufferSize - start) < length) {
       return false;
     }
-    merged_ranges.emplace_back(start, length);
+    merged_ranges[used++] = {start, length};
   }
+  merged_ranges = merged_ranges.first(used);
   if (merged_ranges.empty()) {
     return true;
   }
@@ -582,7 +614,7 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
       merged_ranges[++merged_write] = range_current;
     }
   }
-  merged_ranges.resize(merged_write + 1);
+  merged_ranges = merged_ranges.first(merged_write + 1);
 
   for (const std::pair<uint32_t, uint32_t>& range : merged_ranges) {
     if (!EnsureHostGpuMemoryAllocated(range.first, range.second)) {
@@ -597,8 +629,12 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
     }
     if (!upload_ranges_.empty()) {
       std::pair<uint32_t, uint32_t>& last_upload_range = upload_ranges_.back();
-      if (last_upload_range.first + last_upload_range.second == page_start) {
-        last_upload_range.second += page_count;
+      // Sorted, disjoint byte ranges may still share a boundary page.
+      // Merge only the upload runs, keeping the exact GPU access ranges below.
+      const uint32_t last_end = last_upload_range.first + last_upload_range.second;
+      if (page_start <= last_end) {
+        last_upload_range.second = std::max(last_end, page_start + page_count) -
+                                   last_upload_range.first;
         return;
       }
     }

@@ -181,16 +181,20 @@ WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal, WaitHandle* wait_han
 std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wait_handle_count,
                                            bool wait_all, bool is_alertable,
                                            std::chrono::milliseconds timeout) {
-  std::vector<HANDLE> handles(wait_handle_count);
+  if (!wait_handles || !wait_handle_count || wait_handle_count > MAXIMUM_WAIT_OBJECTS) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return {WaitResult::kFailed, 0};
+  }
+  HANDLE handles[MAXIMUM_WAIT_OBJECTS];
   for (size_t i = 0; i < wait_handle_count; ++i) {
     handles[i] = wait_handles[i]->native_handle();
   }
   DWORD result =
-      WaitForMultipleObjectsEx(DWORD(handles.size()), handles.data(), wait_all ? TRUE : FALSE,
+      WaitForMultipleObjectsEx(DWORD(wait_handle_count), handles, wait_all ? TRUE : FALSE,
                                DWORD(timeout.count()), is_alertable ? TRUE : FALSE);
-  if (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + handles.size()) {
+  if (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + wait_handle_count) {
     return std::pair<WaitResult, size_t>(WaitResult::kSuccess, result - WAIT_OBJECT_0);
-  } else if (result >= WAIT_ABANDONED_0 && result < WAIT_ABANDONED_0 + handles.size()) {
+  } else if (result >= WAIT_ABANDONED_0 && result < WAIT_ABANDONED_0 + wait_handle_count) {
     return std::pair<WaitResult, size_t>(WaitResult::kAbandoned, result - WAIT_ABANDONED_0);
   }
   switch (result) {
@@ -398,9 +402,18 @@ class Win32Thread : public Win32Handle<Thread> {
     delete apc_data;
   }
 
+  static void NTAPI WakeAlertable(ULONG_PTR) {}
+
   void QueueUserCallback(std::function<void()> callback) override {
+    // XThread wakes an alertable wait. It delivers the actual guest APC
+    // itself on return from the wait, so no heap payload is needed here.
+    if (!callback) {
+      QueueUserAPC(WakeAlertable, handle_, 0);
+      return;
+    }
     auto apc_data = new ApcData({std::move(callback)});
-    QueueUserAPC(DispatchApc, handle_, reinterpret_cast<ULONG_PTR>(apc_data));
+    if (!QueueUserAPC(DispatchApc, handle_, reinterpret_cast<ULONG_PTR>(apc_data)))
+      delete apc_data;
   }
 
   bool Resume(uint32_t* out_previous_suspend_count = nullptr) override {

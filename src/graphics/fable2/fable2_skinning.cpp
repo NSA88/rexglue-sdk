@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#if defined(__AVX2__) && defined(__F16C__)
+#include <immintrin.h>
+#endif
 #include <cstring>
 
 #include <rex/graphics/registers.h>
@@ -59,6 +62,32 @@ Half4 ReadHalf4(const uint8_t* bytes) {
           HalfToFloat(b >> 16)};
 }
 
+#if defined(__AVX2__) && defined(__F16C__)
+// Rows are stored as half-precision values on Xbox. Each input dword
+// contains two halves in reverse order. Keep the scalar NaN path so even
+// signaling NaNs retain their original payload when unpacked.
+inline __m128 DecodeHalf4(const uint8_t* src, bool& finite) {
+  const __m128i be = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src));
+  const __m128i halves = _mm_shuffle_epi8(be, _mm_setr_epi8(
+      3, 2, 1, 0, 7, 6, 5, 4, -1, -1, -1, -1, -1, -1, -1, -1));
+  const __m128i exponent = _mm_set1_epi16(0x7c00);
+  if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(halves, exponent), exponent))) {
+    finite = false;
+    const Half4 v = ReadHalf4(src);
+    return _mm_setr_ps(v.x, v.y, v.z, v.w);
+  }
+  return _mm_cvtph_ps(halves);
+}
+
+struct alignas(16) BoneColumns {
+  __m128 x, y, z, w;
+};
+
+inline __m256 PositionAndNormal(float position, float normal) {
+  return _mm256_set_m128(_mm_set1_ps(normal), _mm_set1_ps(position));
+}
+#endif
+
 float SignedField(uint32_t packed, uint32_t offset, uint32_t width, bool no_zero) {
   const int32_t value = int32_t(packed << (32 - offset - width)) >> (32 - width);
   if (no_zero) {
@@ -78,6 +107,85 @@ uint32_t PackSignedInteger(float value, uint32_t width, uint32_t offset) {
 }
 
 float XenosMul(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }
+
+#if defined(__AVX2__) && defined(__F16C__)
+// Report success only when the entire draw can be computed without a
+// non-finite value. A partial buffer is never published to guest memory.
+[[clang::noinline]] bool TrySkinHaswell(const uint8_t* vertices, const uint8_t* bones,
+    uint32_t vertex_count, uint32_t index_offset, uint32_t bone_count, bool normal_no_zero,
+    std::vector<uint8_t>& output) {
+  // Vertex indices are unsigned bytes, even if the buffer is larger.
+  alignas(32) BoneColumns columns[256];
+  bool finite = true;
+  for (uint32_t bone = 0; bone < std::min(bone_count, 256u); ++bone) {
+    const uint8_t* raw = bones + size_t(bone) * kBoneDwords * 4;
+    __m128 a = DecodeHalf4(raw, finite);
+    __m128 b = DecodeHalf4(raw + 8, finite);
+    __m128 c = DecodeHalf4(raw + 16, finite);
+    if (!finite) return false;
+    __m128 d = _mm_setzero_ps();
+    _MM_TRANSPOSE4_PS(a, b, c, d);
+    columns[bone] = {a,b,c,d};
+  }
+  output.resize(size_t(vertex_count) * kOutputDwords * 4);
+  for (uint32_t i = 0; i < vertex_count; ++i) {
+    const uint8_t* vertex = vertices + size_t(i + index_offset) * kVertexDwords * 4;
+    Half4 p;
+    const __m128 decoded = DecodeHalf4(vertex, finite);
+    if (!finite) return false;
+    static_assert(sizeof(p)==sizeof(decoded));
+    std::memcpy(&p, &decoded, sizeof(p));
+    const uint32_t packed_normal = ReadBigEndian(vertex + 8);
+    const float nx = SignedField(packed_normal, 0, 11, normal_no_zero);
+    const float ny = SignedField(packed_normal, 11, 11, normal_no_zero);
+    const float nz = SignedField(packed_normal, 22, 10, normal_no_zero);
+    const uint32_t bone_indices = ReadBigEndian(vertex + 12);
+    const uint32_t bone_weights = ReadBigEndian(vertex + 16);
+
+    // Low half: XYZ position. High half: XYZ normal. Match the exact
+    // order of the scalar operations, including the final weighting.
+    const __m256 zw = PositionAndNormal(p.w, nz);
+    const __m256 xy = PositionAndNormal(p.y, nx);
+    const __m256 yx = PositionAndNormal(p.x, ny);
+    __m256 accum = _mm256_setzero_ps();
+    for (uint32_t b = 0; b < 4; ++b) {
+      const uint32_t bone = (bone_indices >> (b * 8)) & 0xFF;
+      if (bone >= bone_count) return false;
+      const uint32_t wb = (bone_weights >> (b * 8)) & 0xFF;
+      const BoneColumns& c = columns[bone];
+      const __m256 a = _mm256_mul_ps(_mm256_broadcast_ps(&c.w), zw);
+      const __m256 d = _mm256_mul_ps(_mm256_broadcast_ps(&c.y), xy);
+      const __m256 e = _mm256_mul_ps(_mm256_broadcast_ps(&c.x), yx);
+      __m256 pn = _mm256_add_ps(_mm256_add_ps(a, d), e);
+      pn = _mm256_insertf128_ps(pn, _mm_add_ps(_mm256_castps256_ps128(pn), c.z), 0);
+      const __m256 weight = _mm256_set1_ps(float(wb) * (1.0f / 255.0f));
+      accum = _mm256_add_ps(accum, _mm256_mul_ps(pn, weight));
+    }
+    alignas(16) float position[4], normal[4];
+    _mm_store_ps(position, _mm256_castps256_ps128(accum));
+    _mm_store_ps(normal, _mm256_extractf128_ps(accum, 1));
+    const float scale = 1.0f / std::sqrt(std::fabs(normal[0] * normal[0] + normal[2] * normal[2] +
+                                                   normal[1] * normal[1]));
+    const float out_x = XenosMul(normal[0], scale) * 511.0f;
+    const float out_y = XenosMul(normal[1], scale) * 511.0f;
+    const float out_z = XenosMul(normal[2], scale) * 511.0f;
+
+    uint8_t* element = output.data() + size_t(i) * kOutputDwords * 4;
+    for (uint32_t row = 0; row < 3; ++row) {
+      uint32_t bits;
+      std::memcpy(&bits, &position[row], sizeof(bits));
+      WriteBigEndian(element + row * 4, bits);
+    }
+    // Decoding and re-encoding the two 16-bit floats keeps their bytes.
+    std::memcpy(element + 12, vertex + 20, 4);
+    WriteBigEndian(element + 16, PackSignedInteger(out_x, 10, 0) | PackSignedInteger(out_y, 10, 10) |
+                                     PackSignedInteger(out_z, 10, 20) |
+                                     PackSignedInteger(out_x, 2, 30));
+  }
+
+  return true;
+}
+#endif
 
 }  // namespace
 
@@ -145,63 +253,71 @@ bool ComputeFable2Skinning(const RegisterFile& regs, memory::Memory& memory,
     return false;
   }
 
-  // The bone matrices (three rows of four half floats each), decoded once
-  // instead of for every vertex that uses them.
-  static thread_local std::vector<Half4> bone_rows;
-  bone_rows.resize(size_t(bone_count) * 3);
-  for (uint32_t bone = 0; bone < bone_count; ++bone) {
-    for (uint32_t row = 0; row < 3; ++row) {
-      bone_rows[size_t(bone) * 3 + row] =
-          ReadHalf4(bones + size_t(bone) * kBoneDwords * 4 + row * 8);
-    }
-  }
-
+  // The bone matrices are handled by the PC path when all inputs are finite.
   static thread_local std::vector<uint8_t> output_scratch;
   std::vector<uint8_t> output_capture;
   std::vector<uint8_t>& output = capture ? output_capture : output_scratch;
-  output.resize(size_t(vertex_count) * kOutputDwords * 4);
-  for (uint32_t i = 0; i < vertex_count; ++i) {
-    const uint8_t* vertex = vertices + size_t(i + index_offset) * kVertexDwords * 4;
-    const Half4 p = ReadHalf4(vertex);
-    const uint32_t packed_normal = ReadBigEndian(vertex + 8);
-    const float nx = SignedField(packed_normal, 0, 11, normal_no_zero);
-    const float ny = SignedField(packed_normal, 11, 11, normal_no_zero);
-    const float nz = SignedField(packed_normal, 22, 10, normal_no_zero);
-    const uint32_t bone_indices = ReadBigEndian(vertex + 12);
-    const uint32_t bone_weights = ReadBigEndian(vertex + 16);
-
-    float position[3] = {};
-    float normal[3] = {};
-    for (uint32_t b = 0; b < 4; ++b) {
-      const uint32_t bone = (bone_indices >> (b * 8)) & 0xFF;
-      if (bone >= bone_count) {
-        return false;
-      }
-      const float weight = float((bone_weights >> (b * 8)) & 0xFF) * (1.0f / 255.0f);
-      const Half4* const bone_matrix = &bone_rows[size_t(bone) * 3];
+#if defined(__AVX2__) && defined(__F16C__)
+  if (!TrySkinHaswell(vertices, bones, vertex_count, index_offset, bone_count, normal_no_zero,
+                      output))
+#endif
+  {
+    // The bone matrices (three rows of four half floats each), decoded once
+    // instead of for every vertex that uses them.
+    static thread_local std::vector<Half4> bone_rows;
+    bone_rows.resize(size_t(bone_count) * 3);
+    for (uint32_t bone = 0; bone < bone_count; ++bone) {
       for (uint32_t row = 0; row < 3; ++row) {
-        const Half4& m = bone_matrix[row];
-        position[row] += (m.w * p.w + m.y * p.y + m.x * p.x + m.z) * weight;
-        normal[row] += (nz * m.w + nx * m.y + ny * m.x) * weight;
+        bone_rows[size_t(bone) * 3 + row] =
+            ReadHalf4(bones + size_t(bone) * kBoneDwords * 4 + row * 8);
       }
     }
-    const float scale = 1.0f / std::sqrt(std::fabs(normal[0] * normal[0] + normal[2] * normal[2] +
-                                                   normal[1] * normal[1]));
-    const float out_x = XenosMul(normal[0], scale) * 511.0f;
-    const float out_y = XenosMul(normal[1], scale) * 511.0f;
-    const float out_z = XenosMul(normal[2], scale) * 511.0f;
 
-    uint8_t* element = output.data() + size_t(i) * kOutputDwords * 4;
-    for (uint32_t row = 0; row < 3; ++row) {
-      uint32_t bits;
-      std::memcpy(&bits, &position[row], sizeof(bits));
-      WriteBigEndian(element + row * 4, bits);
+    output.resize(size_t(vertex_count) * kOutputDwords * 4);
+    for (uint32_t i = 0; i < vertex_count; ++i) {
+      const uint8_t* vertex = vertices + size_t(i + index_offset) * kVertexDwords * 4;
+      const Half4 p = ReadHalf4(vertex);
+      const uint32_t packed_normal = ReadBigEndian(vertex + 8);
+      const float nx = SignedField(packed_normal, 0, 11, normal_no_zero);
+      const float ny = SignedField(packed_normal, 11, 11, normal_no_zero);
+      const float nz = SignedField(packed_normal, 22, 10, normal_no_zero);
+      const uint32_t bone_indices = ReadBigEndian(vertex + 12);
+      const uint32_t bone_weights = ReadBigEndian(vertex + 16);
+
+      float position[3] = {};
+      float normal[3] = {};
+      for (uint32_t b = 0; b < 4; ++b) {
+        const uint32_t bone = (bone_indices >> (b * 8)) & 0xFF;
+        if (bone >= bone_count) {
+          return false;
+        }
+        const float weight = float((bone_weights >> (b * 8)) & 0xFF) * (1.0f / 255.0f);
+        const Half4* const bone_matrix = &bone_rows[size_t(bone) * 3];
+        for (uint32_t row = 0; row < 3; ++row) {
+          const Half4& m = bone_matrix[row];
+          position[row] += (m.w * p.w + m.y * p.y + m.x * p.x + m.z) * weight;
+          normal[row] += (nz * m.w + nx * m.y + ny * m.x) * weight;
+        }
+      }
+      const float scale = 1.0f / std::sqrt(std::fabs(normal[0] * normal[0] + normal[2] * normal[2] +
+                                                     normal[1] * normal[1]));
+      const float out_x = XenosMul(normal[0], scale) * 511.0f;
+      const float out_y = XenosMul(normal[1], scale) * 511.0f;
+      const float out_z = XenosMul(normal[2], scale) * 511.0f;
+
+      uint8_t* element = output.data() + size_t(i) * kOutputDwords * 4;
+      for (uint32_t row = 0; row < 3; ++row) {
+        uint32_t bits;
+        std::memcpy(&bits, &position[row], sizeof(bits));
+        WriteBigEndian(element + row * 4, bits);
+      }
+      // Decoding and re-encoding the two 16-bit floats keeps their bytes.
+      std::memcpy(element + 12, vertex + 20, 4);
+      WriteBigEndian(element + 16, PackSignedInteger(out_x, 10, 0) | PackSignedInteger(out_y, 10, 10) |
+                                       PackSignedInteger(out_z, 10, 20) |
+                                       PackSignedInteger(out_x, 2, 30));
     }
-    // Decoding and re-encoding the two 16-bit floats keeps their bytes.
-    std::memcpy(element + 12, vertex + 20, 4);
-    WriteBigEndian(element + 16, PackSignedInteger(out_x, 10, 0) | PackSignedInteger(out_y, 10, 10) |
-                                     PackSignedInteger(out_z, 10, 20) |
-                                     PackSignedInteger(out_x, 2, 30));
+
   }
 
   if (capture) {

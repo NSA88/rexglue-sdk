@@ -10,6 +10,8 @@
  */
 
 #include <rex/graphics/graphics_system.h>
+#include "fable2_pacing.h"
+#include "../n1_vblank.h"
 
 #include <algorithm>
 #include <cctype>
@@ -17,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <utility>
 
 #include <rex/cvar.h>
@@ -40,13 +43,49 @@ REXCVAR_DEFINE_BOOL(store_shaders, true, "GPU",
                     "Store shaders persistently and load them when loading games to avoid "
                     "runtime spikes and freezes when playing the game not for the first time.");
 
-// Keep the legacy guest timing by default. Titles with their own host frame
-// limiter can disable this independently of tear-free host presentation.
+REXCVAR_DECLARE(int32_t, frame_limit);
+REXCVAR_DECLARE(bool, log_guest_fps);
+
 REXCVAR_DEFINE_BOOL(guest_vblank_pacing, true, "GPU",
-                    "Pace emulated vblank interrupts at the guest refresh rate when VSync is on")
+                    "Pace emulated vblanks with VSync or Fable II's 30 FPS mode")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace {
+
+struct VblankWindow {
+  using Clock = rex::n1_vblank::Clock;
+  Clock::time_point start{};
+  uint64_t signals = 0, bursts = 0, burst_signals = 0, peak = 0, yields = 0;
+  double burst_ms = 0, peak_ms = 0, late_ms = 0;
+
+  void Add(Clock::time_point begin, rex::n1_vblank::Batch batch, double late, bool paced) {
+    const auto end = Clock::now();
+    if (!signals) {
+      start = begin;
+    }
+    signals += batch.signals;
+    yields += batch.yields;
+    late_ms = std::max(late_ms, late);
+    // A burst is one guest clock sample with multiple deadlines due,
+    // including the time spent yielding between groups.
+    if (batch.signals > 1) {
+      const auto ms = rex::n1_vblank::Milliseconds(end - begin);
+      ++bursts;
+      burst_signals += batch.signals;
+      peak = std::max(peak, batch.signals);
+      burst_ms += ms;
+      peak_ms = std::max(peak_ms, ms);
+    }
+    if (end - start >= std::chrono::seconds(5)) {
+      REXGPU_INFO("[n1-vblank] window_ms={:.1f} group={} signals={} bursts={} "
+                  "burst_signals={} burst_max={} burst_ms={:.3f} burst_max_ms={:.3f} "
+                  "late_max_ms={:.3f} yields={}",
+                  rex::n1_vblank::Milliseconds(end - start), paced ? rex::n1_vblank::kGroupSize : 0,
+                  signals, bursts, burst_signals, peak, burst_ms, peak_ms, late_ms, yields);
+      *this = {};
+    }
+  }
+};
 
 rex::graphics::CommandProcessor::SwapPostEffect ParseSwapPostEffect(
     const std::string& effect_name) {
@@ -164,23 +203,43 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
         uint64_t vsync_interval_ticks =
             std::max(uint64_t(1), uint64_t(double(guest_tick_frequency) / refresh_rate_hz));
         uint64_t no_vsync_interval_ticks = std::max(uint64_t(1), guest_tick_frequency / 1000);
+        const bool allow_groups = n1_vblank::Enabled("FABLE_N3_EXPERIMENTAL_GROUPS") &&
+                                  !n1_vblank::Enabled("FABLE_N1_NO_PACING");
+        const bool force_profile = n1_vblank::Enabled("FABLE_N1_PROFILE");
+        VblankWindow profile;
+        uint32_t consecutive = 0;
         uint64_t last_frame_time = chrono::Clock::QueryGuestTickCount();
         PreciseSleeper sleeper;
         while (vsync_worker_running_) {
           uint64_t current_time = chrono::Clock::QueryGuestTickCount();
-          uint64_t interval_ticks =
-              (REXCVAR_GET(vsync) && REXCVAR_GET(guest_vblank_pacing))
-                  ? vsync_interval_ticks : no_vsync_interval_ticks;
-          while (current_time - last_frame_time >= interval_ticks) {
-            MarkVblank();
-            last_frame_time += interval_ticks;
+          const bool refresh = UseFableGuestRefresh(REXCVAR_GET(guest_vblank_pacing),
+                                                     REXCVAR_GET(vsync), REXCVAR_GET(frame_limit));
+          const uint64_t interval_ticks = refresh ? vsync_interval_ticks : no_vsync_interval_ticks;
+          const bool paced = allow_groups && !refresh;
+          const auto elapsed_ticks = current_time - last_frame_time;
+          if (elapsed_ticks >= interval_ticks) {
+            const bool measure = force_profile || REXCVAR_GET(log_guest_fps);
+            const auto begin = measure ? n1_vblank::Clock::now() : n1_vblank::Clock::time_point{};
+            const auto batch = n1_vblank::Drain(
+                current_time, last_frame_time, interval_ticks, paced, consecutive,
+                [this] { MarkVblank(); }, [] { std::this_thread::yield(); },
+                &vsync_worker_running_);
+            if (measure) {
+              profile.Add(begin, batch, (elapsed_ticks - interval_ticks) * 1000.0 /
+                                            guest_tick_frequency, paced);
+            } else if (profile.signals) {
+              profile = {};
+            }
           }
           // Sleep until the next vblank. A 1 ms Sleep can round up to the
           // 15.6 ms timer tick on Windows, delivering vblanks in bursts.
           uint64_t elapsed = chrono::Clock::QueryGuestTickCount() - last_frame_time;
           uint64_t remaining = elapsed < interval_ticks ? interval_ticks - elapsed : 0;
-          sleeper.SleepFor(std::chrono::nanoseconds(remaining * 1000000000ull /
-                                                    guest_tick_frequency));
+          const auto sleep_ns = remaining * 1000000000ull / guest_tick_frequency;
+          if (sleep_ns) {
+            consecutive = 0;
+            sleeper.SleepFor(std::chrono::nanoseconds(sleep_ns));
+          }
         }
         return 0;
       }));
@@ -194,8 +253,9 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
 
 void GraphicsSystem::Shutdown() {
   if (command_processor_) {
+    // The GPU thread may need a final interrupt to finish a wait. Keep
+    // vblank running until it stops, but retain the counter until both join.
     command_processor_->Shutdown();
-    command_processor_.reset();
   }
 
   if (vsync_worker_thread_) {
@@ -203,6 +263,7 @@ void GraphicsSystem::Shutdown() {
     vsync_worker_thread_->Wait(0, 0, 0, nullptr);
     vsync_worker_thread_.reset();
   }
+  command_processor_.reset();
 
   if (presenter_) {
     if (app_context_) {

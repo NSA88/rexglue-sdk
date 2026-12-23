@@ -87,8 +87,8 @@ class CommandProcessor {
   CommandProcessor(GraphicsSystem* graphics_system, system::KernelState* kernel_state);
   virtual ~CommandProcessor();
 
-  uint32_t counter() const { return counter_; }
-  void increment_counter() { counter_++; }
+  uint32_t counter() const { return counter_.load(std::memory_order_relaxed); }
+  void increment_counter() { counter_.fetch_add(1, std::memory_order_relaxed); }
 
   Shader* active_vertex_shader() const { return active_vertex_shader_; }
   Shader* active_pixel_shader() const { return active_pixel_shader_; }
@@ -308,12 +308,17 @@ class CommandProcessor {
   uint64_t fps_log_worst_events_[4] = {};
   system::object_ref<system::XHostThread> worker_thread_;
 
+  // Only the GPU worker consumes these callbacks. Never run one under the lock.
+  std::mutex pending_fns_mutex_;
+  std::atomic<bool> has_pending_fns_{false};
   std::queue<std::function<void()>> pending_fns_;
 
   // MicroEngine binary from PM4_ME_INIT
   std::vector<uint32_t> me_bin_;
 
-  uint32_t counter_ = 0;
+  // The vblank producer and the swap consumer both advance the same counter.
+  // This is a guest value, not a publication fence.
+  std::atomic<uint32_t> counter_{0};
 
   uint32_t primary_buffer_ptr_ = 0;
   uint32_t primary_buffer_size_ = 0;
@@ -324,6 +329,8 @@ class CommandProcessor {
 
   std::unique_ptr<rex::thread::Event> write_ptr_index_event_;
   std::atomic<uint32_t> write_ptr_index_;
+  // Single consumer. Uses the alignment gap before the map on Win64.
+  std::atomic<uint32_t> write_ptr_wait_slot_{0};
 
   // Some titles submit writes beyond the emulated register file range in PM4
   // packets. Preserve these values so dependent packet logic can still observe

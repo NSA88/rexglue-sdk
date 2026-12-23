@@ -10,6 +10,9 @@
  */
 
 #include <algorithm>
+#if defined(_WIN32) && defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <cctype>
 #include <cinttypes>
 #include <cmath>
@@ -51,6 +54,10 @@
 #include <rex/graphics/frame_dump.h>
 #include <rex/graphics/frame_events.h>
 #include <rex/graphics/graphics_system.h>
+#include <rex/graphics/precise_sleeper.h>
+#include "fable2_pacing.h"
+#include "n1_command_wake.h"
+#include <cstdlib>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/sampler_info.h>
 #include <rex/graphics/xenos.h>
@@ -63,6 +70,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 
+REXCVAR_DECLARE(bool, guest_vblank_pacing);
 REXCVAR_DEFINE_BOOL(vsync, true, "GPU",
                     "Enable vertical sync. On Windows, guest swaps also wait for the display's "
                     "real vertical blank (at most one per refresh, or per N refreshes when "
@@ -200,6 +208,10 @@ REXCVAR_DEFINE_BOOL(async_shader_compilation, true, "GPU",
                     "pipelines are being prepared.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(fable_ring_progress, true, "GPU",
+                    "Publish completed primary packets to the Fable II render thread")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(async_pipeline_wait, true, "GPU",
                     "When a draw needs a pipeline that is still being created in the background, "
                     "wait for it instead of skipping the draw. Skipped draws cause missing "
@@ -225,6 +237,139 @@ namespace rex::graphics {
 using namespace rex::graphics::xenos;
 
 namespace {
+
+#if defined(_WIN32) && defined(_M_X64)
+bool QueueSwitch(const char* key) {
+  const char* value = std::getenv(key);
+  return value && std::strcmp(value, "1") == 0;
+}
+const bool n1_queue_enabled = !QueueSwitch("FABLE_N1_NO_QUEUE");
+const bool n1_profile = QueueSwitch("FABLE_N1_PROFILE");
+// A single GPU plugin services the game. Producers touch only these aggregate
+// counters during diagnostic runs. The other totals belong to the consumer.
+struct alignas(64) N1PublishStats {
+  std::atomic<uint64_t> writes{0}, signals{0};
+};
+N1PublishStats n1_publish;
+struct N1WaitStats {
+  uint64_t gaps = 0, waits = 0, samples = 0, before = 0, after = 0;
+  uint32_t max_before = 0, max_after = 0;
+  void add(n1_queue::Result r) {
+    waits += r.waited;
+    if (!r.timed) return;
+    ++samples;
+    before += r.before_us;
+    after += r.after_us;
+    max_before = std::max(max_before, r.before_us);
+    max_after = std::max(max_after, r.after_us);
+  }
+  void report() {
+    const auto writes = n1_publish.writes.exchange(0, std::memory_order_relaxed);
+    const auto signals = n1_publish.signals.exchange(0, std::memory_order_relaxed);
+    REXGPU_INFO("[n1-queue] enabled={} writes={} signals={} gaps={} waits={} sampled={} "
+                "pre_us={} post_us={} peak_pre_us={} peak_post_us={}",
+                int(n1_queue_enabled), writes, signals, gaps, waits, samples,
+                before, after, max_before, max_after);
+    *this = {};
+  }
+};
+thread_local N1WaitStats n1_wait;
+
+// N3 partitions the CPU-side kIdle span, never the CPU time of the producer.
+// ClaimWake timestamps just before its CAS, after the write-pointer store and
+// before Event::Set. Post includes producer, OS and consumer overhead. A
+// successful wait can consume a coalesced event, so pairs are estimates.
+struct N3Idle {
+  uint64_t gaps = 0, idle = 0, pairs = 0, pre = 0, post = 0;
+  uint64_t timeouts = 0, timeout = 0, other_waits = 0, other_wait = 0, tick = 0;
+  uint32_t max_gap = 0, max_pre = 0, max_post = 0, max_timeout = 0;
+
+  void AddWait(n1_queue::Result r, rex::thread::WaitResult status, uint32_t elapsed,
+               bool control_pending) {
+    if (!r.waited) return;  // A post-arm recheck belongs to the polling residual.
+    if (status == rex::thread::WaitResult::kTimeout) {
+      // Even if a publication raced a timeout, do not charge it to both.
+      ++timeouts;
+      timeout += elapsed;
+      max_timeout = std::max(max_timeout, elapsed);
+    } else if (status == rex::thread::WaitResult::kSuccess && r.timed && !control_pending) {
+      ++pairs;
+      pre += r.before_us;
+      post += r.after_us;
+      max_pre = std::max(max_pre, r.before_us);
+      max_post = std::max(max_post, r.after_us);
+    } else {
+      ++other_waits;
+      other_wait += elapsed;
+    }
+  }
+
+  void AddGap(uint32_t elapsed) {
+    ++gaps;
+    idle += elapsed;
+    max_gap = std::max(max_gap, elapsed);
+  }
+
+  uint64_t Residual() const {
+    const auto classified = pre + post + timeout + other_wait + tick;
+    return idle > classified ? idle - classified : 0;
+  }
+
+  void Merge(const N3Idle& f) {
+    gaps += f.gaps;
+    idle += f.idle;
+    pairs += f.pairs;
+    pre += f.pre;
+    post += f.post;
+    timeouts += f.timeouts;
+    timeout += f.timeout;
+    other_waits += f.other_waits;
+    other_wait += f.other_wait;
+    tick += f.tick;
+    max_gap = std::max(max_gap, f.max_gap);
+    max_pre = std::max(max_pre, f.max_pre);
+    max_post = std::max(max_post, f.max_post);
+    max_timeout = std::max(max_timeout, f.max_timeout);
+  }
+
+  void Log(const char* marker, uint64_t sequence, uint64_t frames, double ms) const {
+    REXGPU_INFO("[{}] seq={} frames={} span_ms={:.1f} gaps={} idle_us={} peak_gap_us={} "
+                "pairs={} pre_us={} post_us={} peak_pre_us={} peak_post_us={} "
+                "timeouts={} timeout_us={} peak_timeout_us={} other_waits={} "
+                "other_wait_us={} tick_us={} rest_us={}",
+                marker, sequence, frames, ms, gaps, idle, max_gap, pairs, pre, post, max_pre,
+                max_post, timeouts, timeout, max_timeout, other_waits, other_wait, tick, Residual());
+  }
+};
+
+struct N3Queue {
+  using Clock = std::chrono::steady_clock;
+  N3Idle frame{}, window{};
+  Clock::time_point start{};
+  uint64_t seq = 0, frames = 0;
+
+  // Keep the frame boundary identical to the existing hitch recorder.
+  // Emit the 5 s window at a swap, also when log_guest_fps is off. Leave
+  // setup (everything before the first swap) out of those rolling totals.
+  void EndFrame(Clock::time_point now) {
+    if (seq++) {
+      window.Merge(frame);
+      ++frames;
+      if (now - start >= std::chrono::seconds(5)) {
+        window.Log("n3-queue", seq, frames,
+                   std::chrono::duration<double, std::milli>(now - start).count());
+        start = now;
+        frames = 0;
+        window = {};
+      }
+    } else {
+      start = now;
+    }
+    frame = {};
+  }
+};
+thread_local N3Queue n3_queue;
+#endif
 
 ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
   if (value == "fast") {
@@ -298,11 +443,17 @@ void CommandProcessor::InitializeShaderStorage(const std::filesystem::path& cach
                                                uint32_t title_id, bool blocking) {}
 
 void CommandProcessor::CallInThread(std::function<void()> fn) {
-  if (pending_fns_.empty() && system::XThread::IsInThread(worker_thread_.get())) {
+  if (!has_pending_fns_.load(std::memory_order_acquire) &&
+      system::XThread::IsInThread(worker_thread_.get())) {
     fn();
-  } else {
-    pending_fns_.push(std::move(fn));
+    return;
   }
+  {
+    std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+    pending_fns_.push(std::move(fn));
+    has_pending_fns_.store(true, std::memory_order_release);
+  }
+  write_ptr_index_event_->Set();
 }
 
 void CommandProcessor::ClearCaches() {}
@@ -427,10 +578,18 @@ void CommandProcessor::WorkerThreadMain() {
     return;
   }
 
+#if defined(_WIN32) && defined(_M_X64)
+  n1_queue::PollBudget poll_budget;
+#endif
   while (worker_running_) {
-    while (!pending_fns_.empty()) {
-      auto fn = std::move(pending_fns_.front());
-      pending_fns_.pop();
+    while (has_pending_fns_.load(std::memory_order_acquire)) {
+      std::function<void()> fn;
+      {
+        std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+        fn = std::move(pending_fns_.front());
+        pending_fns_.pop();
+        has_pending_fns_.store(!pending_fns_.empty(), std::memory_order_release);
+      }
       fn();
     }
 
@@ -438,27 +597,70 @@ void CommandProcessor::WorkerThreadMain() {
     if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
       SCOPE_profile_cpu_i("gpu", "rex::graphics::CommandProcessor::Stall");
       REX_FRAME_ZONE(kIdle);
-      // We've run out of commands to execute.
-      // We spin here waiting for new ones, as the overhead of waiting on our
-      // event is too high.
+#if defined(_WIN32) && defined(_M_X64)
+      const uint32_t idle_start = n1_profile ? n1_queue::Micros() : 0;
+#endif
       PrepareForWait();
+#if defined(_WIN32) && defined(_M_X64)
+      const uint32_t spin_limit = n1_queue_enabled ? poll_budget.limit() : 64;
+      bool blocked = false;
+      if (n1_profile) ++n1_wait.gaps;
+#endif
       uint32_t loop_count = 0;
       do {
-        // If we spin around too much, revert to a "low-power" state.
-        if (loop_count > 500) {
-          const int wait_time_ms = 5;
-          rex::thread::Wait(write_ptr_index_event_.get(), true,
-                            std::chrono::milliseconds(wait_time_ms));
+#if defined(_WIN32) && defined(_M_X64)
+        if (loop_count < spin_limit) {
+          ++loop_count;
+          _mm_pause();
+        } else {
+          const uint32_t wait_start = n1_profile ? n1_queue::Micros() : 0;
+          rex::thread::WaitResult status = rex::thread::WaitResult::kFailed;
+          auto sleep = [this, &status]() {
+            status = rex::thread::Wait(write_ptr_index_event_.get(), true,
+                                       std::chrono::milliseconds(5));
+          };
+          n1_queue::Result result;
+          if (n1_queue_enabled) {
+            result = n1_queue::WaitIfEmpty(write_ptr_wait_slot_, n1_profile, [this]() {
+              const auto w = write_ptr_index_.load();
+              return worker_running_.load() && !has_pending_fns_.load(std::memory_order_acquire) &&
+                     (w == 0xBAADF00D || w == read_ptr_index_);
+            }, sleep);
+          } else {
+            sleep();
+            result.waited = true;
+          }
+          if (n1_profile) {
+            const uint32_t elapsed = n1_queue::Micros() - wait_start;
+            n1_wait.add(result);
+            n3_queue.frame.AddWait(result, status, elapsed,
+                                   has_pending_fns_.load(std::memory_order_relaxed));
+          }
+          if (result.waited) {
+            blocked = true;
+            const uint32_t tick_start = n1_profile ? n1_queue::Micros() : 0;
+            OnWaitTick();  // Still poll outstanding visibility queries on timeout.
+            if (n1_profile) n3_queue.frame.tick += n1_queue::Micros() - tick_start;
+          }
+        }
+#else
+        if (loop_count++ > 500) {
+          rex::thread::Wait(write_ptr_index_event_.get(), true, std::chrono::milliseconds(5));
           OnWaitTick();
         }
-
         rex::thread::MaybeYield();
-        loop_count++;
+#endif
         write_ptr_index = write_ptr_index_.load();
-      } while (worker_running_ && pending_fns_.empty() &&
+      } while (worker_running_ && !has_pending_fns_.load(std::memory_order_acquire) &&
                (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
+#if defined(_WIN32) && defined(_M_X64)
+      if (n1_queue_enabled) poll_budget.finish(blocked);
+#endif
       ReturnFromWait();
-      if (!worker_running_ || !pending_fns_.empty()) {
+#if defined(_WIN32) && defined(_M_X64)
+      if (n1_profile) n3_queue.frame.AddGap(n1_queue::Micros() - idle_start);
+#endif
+      if (!worker_running_ || has_pending_fns_.load(std::memory_order_acquire)) {
         continue;
       }
     }
@@ -554,7 +756,15 @@ void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_s
 }
 
 void CommandProcessor::UpdateWritePointer(uint32_t value) {
-  write_ptr_index_ = value;
+  write_ptr_index_.store(value);
+#if defined(_WIN32) && defined(_M_X64)
+  const bool signal = !n1_queue_enabled || n1_queue::ClaimWake(write_ptr_wait_slot_, n1_profile);
+  if (n1_profile) {
+    n1_publish.writes.fetch_add(1, std::memory_order_relaxed);
+    if (signal) n1_publish.signals.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (!signal) return;
+#endif
   write_ptr_index_event_->Set();
 }
 
@@ -849,12 +1059,22 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   memory::RingBuffer reader(memory_->TranslatePhysical(primary_buffer_ptr_), primary_buffer_size_);
   reader.set_read_offset(read_index * sizeof(uint32_t));
   reader.set_write_offset(write_index * sizeof(uint32_t));
+  const bool publish_progress = REXCVAR_GET(fable_ring_progress);
   do {
     if (!ExecutePacket(&reader)) {
       // This probably should be fatal - but we're going to continue anyways.
       REXGPU_ERROR("**** PRIMARY RINGBUFFER: Failed to execute packet.");
       assert_always();
       break;
+    }
+    // Port of Vynx-Velvet/Fable2RE 4a5de7db, patches/rexglue-sdk.patch
+    // (ReXGlue BSD). The game polls for newly available ring space. Publish
+    // only completed primary packets, never offsets inside an indirect buffer.
+    // Keep the final writeback in WorkerThreadMain for the whole submission.
+    if (publish_progress && read_ptr_writeback_ptr_) {
+      const auto completed_words = static_cast<uint32_t>(reader.read_offset() / sizeof(uint32_t));
+      memory::store_and_swap<uint32_t>(memory_->TranslatePhysical(read_ptr_writeback_ptr_),
+                                       completed_words);
     }
   } while (reader.read_count());
 
@@ -1945,7 +2165,10 @@ void CommandProcessor::LogGuestFrameTiming() {
     }
     // GPU execution time per guest frame (the GPU is the limit when this is
     // close to the frame time).
-    const std::string gpu_time = TakeGpuTimeReport(fps_log_frames_);
+    const std::string report = TakeGpuTimeReport(fps_log_frames_);
+    // Preserve the single-line FPS record consumed by existing analysis tools.
+    const size_t split = report.find('\n');
+    const std::string_view gpu_time = std::string_view(report).substr(0, split);
     const std::string line = fmt::format(
         "{:.1f} fps over {:.1f} s, slowest frame {:.1f} ms ({} texture loads, {} KB uploaded, "
         "{} shaders translated, {} pipelines created), {} of {} frames over 33 ms; host "
@@ -1956,6 +2179,12 @@ void CommandProcessor::LogGuestFrameTiming() {
         fps_log_worst_events_[3], fps_log_slow_frames_, fps_log_frames_,
         (presents - fps_log_presents_) / seconds, gpu_time, syncs.empty() ? "none" : syncs);
     REXGPU_INFO("[guest-fps] {}", line);
+    if (split != std::string::npos) {
+      REXGPU_INFO("[gpu-details]{}", std::string_view(report).substr(split));
+    }
+#if defined(_WIN32) && defined(_M_X64)
+    if (n1_profile) n1_wait.report();
+#endif
     if (!host.empty()) {
       REXGPU_INFO("[host-perf] {}", host);
     }
@@ -2015,9 +2244,29 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   // One frame recorder row per guest swap, ending once the swap is issued.
   // The level follows the cvar here, so it can change while the game runs.
   rex_frame_recorder_end_frame();
-  rex_frame_recorder_set_level(static_cast<uint32_t>(std::max(0, REXCVAR_GET(frame_recorder))));
+  const auto record_level = static_cast<uint32_t>(std::max(0, REXCVAR_GET(frame_recorder)));
+  rex_frame_recorder_set_level(record_level);
+  if (record_level && REXCVAR_GET(log_guest_fps)) {
+    rex::perf::FrameSummary row{};
+    if (rex_frame_recorder_summary(1, &row) && row.frame_ms_max >= 90.0f) {
+      const auto ms = [&](rex::perf::FrameZone z) { return row.zone_ms_mean[uint32_t(z)]; };
+      using Z = rex::perf::FrameZone;
+      REXGPU_INFO("[vk-hitch] total={:.1f} idle={:.1f} reg={:.1f} limiter={:.1f} "
+                  "swap={:.1f} draw={:.1f} copy={:.1f} submit={:.1f} fence={:.1f} "
+                  "other={:.1f} draws={:.0f}",
+                  row.frame_ms_max, ms(Z::kIdle), ms(Z::kRegWait), ms(Z::kLimiter),
+                  ms(Z::kSwap), ms(Z::kDraw), ms(Z::kCopy), ms(Z::kEndSubmission),
+                  ms(Z::kFenceWait), row.other_ms_mean, row.zone_calls_mean[uint32_t(Z::kDraw)]);
+#if defined(_WIN32) && defined(_M_X64)
+      if (n1_profile) n3_queue.frame.Log("n3-hitch", n3_queue.seq + 1, 1, row.frame_ms_max);
+#endif
+    }
+  }
+#if defined(_WIN32) && defined(_M_X64)
+  if (n1_profile) n3_queue.EndFrame(N3Queue::Clock::now());
+#endif
 
-  ++counter_;
+  increment_counter();
   return true;
 }
 
@@ -2046,6 +2295,8 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
 
   bool is_memory = (wait_info & 0x10) != 0;
 
+  unsigned fast_retries = 8;
+  bool first_wait = true;
   bool matched = false;
   do {
     uint32_t value = 0;
@@ -2089,57 +2340,79 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
     if (!matched) {
       // Wait.
       if (wait >= 0x100) {
-        // Diagnostic: per-second summary of WAIT_REG_MEM wait-hint sleeps
-        // (the vsync path that sleeps wait/0x100 ms). Long, frequent
-        // sleeps here mean the guest's own frame loop is pacing itself.
-        static uint64_t diag_waits = 0;
-        static uint64_t diag_sleep_ms = 0;
-        static auto diag_last_log =
-            std::chrono::steady_clock::now();
-        diag_waits++;
-        if (REXCVAR_GET(vsync)) {
-          diag_sleep_ms += wait / 0x100;
-        }
-        const auto now_log = std::chrono::steady_clock::now();
-        if (now_log - diag_last_log >= std::chrono::seconds(1)) {
-          const auto elapsed_ms = std::chrono::duration_cast<
-              std::chrono::milliseconds>(now_log - diag_last_log)
-                                      .count();
-          REXGPU_INFO(
-              "WAIT_REG_MEM long-waits: {} in {} ms "
-              "(~{:.1f}/s, total sleep {} ms/s, vsync={})",
-              diag_waits, elapsed_ms,
-              1000.0 * static_cast<double>(diag_waits) /
-                  static_cast<double>(elapsed_ms),
-              diag_sleep_ms, REXCVAR_GET(vsync) ? 1 : 0);
-          diag_waits = 0;
-          diag_sleep_ms = 0;
-          diag_last_log = now_log;
-        }
+        // Count failed polls separately from packets. The guest wait hint
+        // isn't the time actually slept, so count calls instead.
+        using Clock = std::chrono::steady_clock;
+        struct WaitStats {
+          Clock::time_point start;
+          uint64_t packets = 0;
+          uint64_t yields = 0;
+          uint64_t timer_calls = 0;
+          uint64_t vsync_sleeps = 0;
+        };
+        static thread_local WaitStats stats{Clock::now()};
+        const bool vsync = REXCVAR_GET(vsync);
         PrepareForWait();
         {
           REX_FRAME_ZONE(kRegWait);
-          if (!REXCVAR_GET(vsync)) {
-            // User wants it fast and dangerous.
-            rex::thread::MaybeYield();
+          if (!vsync) {
+            // A 60 Hz guest retrace can be milliseconds away. Keep short
+            // waits cheap, then give the other guest threads a turn. Only
+            // packets with a long guest wait hint reach this branch.
+            if (fast_retries) {
+              --fast_retries;
+              ++stats.yields;
+              rex::thread::MaybeYield();
+            } else if (UseFableGuestRefresh(REXCVAR_GET(guest_vblank_pacing), false,
+                                             REXCVAR_GET(frame_limit)) &&
+                       REXCVAR_GET(wait_reg_mem_poll_us) > 0) {
+              static thread_local PreciseSleeper sleeper;
+              ++stats.timer_calls;
+              sleeper.SleepFor(std::chrono::microseconds(
+                  std::min<int32_t>(200, REXCVAR_GET(wait_reg_mem_poll_us))));
+            } else {
+              ++stats.yields;
+              rex::thread::MaybeYield();
+            }
           } else {
             auto sleep = std::chrono::microseconds(std::chrono::milliseconds(wait / 0x100));
             const int32_t poll_us = REXCVAR_GET(wait_reg_mem_poll_us);
             if (poll_us > 0) {
               sleep = std::min(sleep, std::chrono::microseconds(poll_us));
             }
+            ++stats.vsync_sleeps;
             rex::thread::Sleep(sleep);
           }
         }
         rex::thread::SyncMemory();
         ReturnFromWait();
 
-        if (!worker_running_) {
-          // Short-circuited exit.
-          return false;
+        // Sample the clock once per waiting packet and occasionally during
+        // prolonged waits, including when a single packet spans a full window.
+        const uint64_t polls = stats.yields + stats.timer_calls + stats.vsync_sleeps;
+        if (first_wait || (polls & 63) == 0) {
+          if (first_wait) {
+            ++stats.packets;
+            first_wait = false;
+          }
+          const auto now = Clock::now();
+          if (now - stats.start >= std::chrono::seconds(5)) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                now - stats.start).count();
+            REXGPU_INFO(
+                "WAIT_REG_MEM long-waits: {} in {} ms (~{:.1f}/s, packets started {}, "
+                "yields {}, timer calls {}, vsync sleep calls {}, vsync={})",
+                polls, ms, 1000.0 * double(polls) / double(ms), stats.packets, stats.yields,
+                stats.timer_calls, stats.vsync_sleeps, vsync ? 1 : 0);
+            stats = WaitStats{now};
+          }
         }
       } else {
         rex::thread::MaybeYield();
+      }
+      // Shutdown must also be able to interrupt a short-hint wait.
+      if (!worker_running_) {
+        return false;
       }
     }
   } while (!matched);
@@ -2298,7 +2571,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
   uint32_t data_value;
   if ((initiator >> 31) & 0x1) {
     // Write counter (GPU vblank counter?).
-    data_value = counter_;
+    data_value = counter();
   } else {
     // Write value.
     data_value = value;

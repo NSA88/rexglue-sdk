@@ -21,6 +21,10 @@
 #include <rex/platform.h>
 #include <rex/stream.h>
 
+#if REX_ARCH_AMD64 && defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 extern "C" {
 #if REX_COMPILER_MSVC
 #pragma warning(push)
@@ -98,6 +102,12 @@ bool XmaContext::Work() {
   }
 
   std::lock_guard<std::mutex> lock(lock_);
+  // The check above is unlocked. A kick decodes inline on the guest thread
+  // while the worker sweeps, and a disable can land in between, so check
+  // again under the lock: never decode, or signal, one kick twice.
+  if (!is_allocated() || !is_enabled()) {
+    return false;
+  }
   set_is_enabled(false);
 
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
@@ -752,7 +762,36 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
   // For testing of vectorized versions, stereo audio is common in 4D5307E6,
   // since the first menu frame; the intro cutscene also has more than 2
   // channels.
-#if REX_ARCH_AMD64
+#if REX_ARCH_AMD64 && defined(__AVX2__)
+  static_assert(kSamplesPerFrame % 16 == 0);
+  const auto* left = reinterpret_cast<const float*>(samples[0]);
+  const __m256 factor = _mm256_set1_ps(scale);
+  // Preserve the SSE conversion order, current rounding mode and saturation.
+  const auto convert8 = [factor](const float* input) {
+    return _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(input), factor));
+  };
+  if (is_two_channel) {
+    const auto* right = reinterpret_cast<const float*>(samples[1]);
+    // Lane-local packing yields L0..3,R0..3 | L4..7,R4..7.
+    const __m256i mask = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(1, 0, 9, 8, 3, 2, 11, 10, 5, 4, 13, 12, 7, 6, 15, 14));
+    for (uint32_t i = 0; i < kSamplesPerFrame; i += 8) {
+      const auto packed = _mm256_packs_epi32(convert8(left + i), convert8(right + i));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 2 * i),
+                          _mm256_shuffle_epi8(packed, mask));
+    }
+  } else {
+    const __m256i mask = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14));
+    for (uint32_t i = 0; i < kSamplesPerFrame; i += 16) {
+      const auto packed = _mm256_packs_epi32(convert8(left + i), convert8(left + i + 8));
+      // Restore consecutive four-sample groups after lane-local packing.
+      const auto ordered = _mm256_permute4x64_epi64(packed, _MM_SHUFFLE(3, 1, 2, 0));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i),
+                          _mm256_shuffle_epi8(ordered, mask));
+    }
+  }
+#elif REX_ARCH_AMD64
   static_assert(kSamplesPerFrame % 8 == 0);
   const auto in_channel_0 = reinterpret_cast<const float*>(samples[0]);
   const __m128 scale_mm = _mm_set1_ps(scale);

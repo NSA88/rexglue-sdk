@@ -12,6 +12,10 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <bit>
+#include <cmath>
+#include <cstdlib>
+#include <string_view>
 
 #include <rex/assert.h>
 #include <rex/audio/conversion.h>
@@ -43,12 +47,11 @@ namespace rex::audio::sdl {
 SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
     : AudioDriver(memory), semaphore_(semaphore) {}
 
-SDLAudioDriver::~SDLAudioDriver() {
-  assert_true(frames_queued_.empty());
-  assert_true(frames_unused_.empty());
-}
+SDLAudioDriver::~SDLAudioDriver() = default;
 
 bool SDLAudioDriver::Initialize() {
+  const char* trace = std::getenv("FABLE2_AUDIO_STATS");
+  stats_ = trace && std::string_view(trace) == "1";
   if (InitializeDevice()) return true;
   // Release only this driver's partial SDL resources. Do not switch the global
   // backend: other clients may still have working devices.
@@ -157,31 +160,49 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
     return;
   }
   const auto input_frame = memory_->TranslateVirtual<float*>(frame_ptr);
-  float* output_frame;
-  {
-    std::unique_lock<std::mutex> guard(frames_mutex_);
-    if (frames_unused_.empty()) {
-      output_frame = new float[frame_samples_];
-    } else {
-      output_frame = frames_unused_.top();
-      frames_unused_.pop();
-    }
+  // AudioSystem serializes submits for this client. Device consumption uses
+  // a separate cache line and releases a permit only for a real consumed frame.
+  if (!pipe_.Push(input_frame)) {
+    ++dropped_;
+    return;
   }
+  if (stats_) Report(input_frame);
+}
 
-  std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
-
-  static uint32_t sdl_submit_count = 0;
-  if (sdl_submit_count < 10) {
-    REXAPU_DEBUG("SDLAudioDriver::SubmitFrame: frame_ptr={:08X} queued_count={}", frame_ptr,
-                 frames_queued_.size() + 1);
-    sdl_submit_count++;
+// Output-level probe adapted from Vynx-Velvet/Fable2RE, hooks_audio_trace.cpp
+// (4a5de7db), MIT, Copyright (c) 2025 RyzenDew, 2026 Fable2RE contributors.
+// Sample the real submitted 6-channel BE mix here. No guest register hook,
+// audio dumps or device-thread logging. Separate actual gaps from quiet mix.
+void SDLAudioDriver::Report(const float* samples) {
+  using namespace std::chrono;
+  const auto now = steady_clock::now();
+  if (last_submit_ == steady_clock::time_point{}) last_report_ = now;
+  else {
+    auto t = duration_cast<microseconds>(now - last_submit_).count();
+    max_submit_us_ = std::max(max_submit_us_, static_cast<uint32_t>(t));
   }
-
-  {
-    std::unique_lock<std::mutex> guard(frames_mutex_);
-    frames_queued_.push(output_frame);
-    PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(frames_queued_.size()));
+  last_submit_ = now;
+  float peak = 0;
+  for (uint32_t i = 0; i < frame_samples_; ++i) {
+    uint32_t be;
+    std::memcpy(&be, samples + i, sizeof(be));
+    const auto value = std::bit_cast<float>(__builtin_bswap32(be));
+    if (std::isfinite(value)) peak = std::max(peak, std::fabs(value));
   }
+  peak_ = std::max(peak_, peak);
+  loud_ += peak > 1e-4f;
+  ++submissions_;
+  if (now - last_report_ < seconds(5)) return;
+  REXAPU_INFO("[audio-flow] window_ms={} frames={} signal={} peak={:.4f} depth={} "
+              "underruns={} missing_ms={:.2f} max_submit_ms={:.2f} max_callback_ms={:.2f} "
+              "dropped={} device_errors={}",
+              duration_cast<milliseconds>(now - last_report_).count(), submissions_, loud_,
+              peak_, pipe_.Depth(), gap_count_.exchange(0), absent_samples_.exchange(0) / 48.0,
+              max_submit_us_ / 1000.0, longest_device_gap_us_.exchange(0) / 1000.0,
+              dropped_, delivery_errors_.exchange(0));
+  last_report_ = now;
+  max_submit_us_ = submissions_ = loud_ = dropped_ = 0;
+  peak_ = 0;
 }
 
 void SDLAudioDriver::Shutdown() {
@@ -198,15 +219,6 @@ void SDLAudioDriver::Shutdown() {
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
     sdl_initialized_ = false;
   }
-  std::unique_lock<std::mutex> guard(frames_mutex_);
-  while (!frames_unused_.empty()) {
-    delete[] frames_unused_.top();
-    frames_unused_.pop();
-  }
-  while (!frames_queued_.empty()) {
-    delete[] frames_queued_.front();
-    frames_queued_.pop();
-  }
 }
 
 void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
@@ -217,65 +229,57 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     return;
   }
   const auto driver = static_cast<SDLAudioDriver*>(userdata);
-  const int sample_count =
-      static_cast<int>(channel_samples_ * std::max<uint8_t>(driver->sdl_device_channels_, 1));
-  const int len = static_cast<int>(sizeof(float) * sample_count);
-  float* data = SDL_stack_alloc(float, sample_count);
-  if (!data) {
-    REXAPU_ERROR("SDLAudioDriver::SDLCallback failed to allocate {} samples", sample_count);
-    return;
+  if (additional_amount <= 0) return;
+  if (driver->stats_) {
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    if (driver->last_callback_ != steady_clock::time_point{}) {
+      const auto elapsed = static_cast<uint32_t>(
+          duration_cast<microseconds>(now - driver->last_callback_).count());
+      if (elapsed > driver->longest_device_gap_us_.load(std::memory_order_relaxed))
+        driver->longest_device_gap_us_.store(elapsed, std::memory_order_relaxed);
+    }
+    driver->last_callback_ = now;
   }
-  // Snapshot once. A change mid-callback would split the frame across two mixes.
-  const StereoFold fold = GetStereoFold();
-  const SurroundMix mix = GetSurroundMix();
+  const int ch = driver->sdl_device_channels_;
+  const int stride = static_cast<int>(sizeof(float)) * ch;
+  const int len = stride * static_cast<int>(channel_samples_);
+  alignas(32) float data[frame_samples_];
+  const bool mute = REXCVAR_GET(audio_mute);
+  const StereoFold fold = ch == 2 ? GetStereoFold() : StereoFold{};
+  const SurroundMix mix = ch == 6 ? GetSurroundMix() : SurroundMix{};
   const float gain = GetOutputGain();
   while (additional_amount > 0) {
-    static uint32_t sdl_callback_count = 0;
-    std::unique_lock<std::mutex> guard(driver->frames_mutex_);
-    if (driver->frames_queued_.empty()) {
-      if (sdl_callback_count < 10) {
-        REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
-        sdl_callback_count++;
+    int bytes = len;
+    const auto buffer = driver->pipe_.Front();
+    if (buffer) {
+      if (!mute) {
+        if (ch == 2)
+          conversion::sequential_6_BE_to_interleaved_2_LE(data, buffer, channel_samples_, fold, gain);
+        else
+          conversion::sequential_6_BE_to_interleaved_6_LE(data, buffer, channel_samples_, mix, gain);
       }
-      std::memset(data, 0, len);
-      if (!SDL_PutAudioStreamData(stream, data, len)) {
-        REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
-        break;
-      }
-      additional_amount -= len;
+      driver->ramp_.Output(data, channel_samples_, ch, mute);
+      driver->started_ = true;
+      driver->pipe_.Pop();
+      // No more reads from buffer. Let the producer run while SDL enqueues.
+      if (!driver->semaphore_->Release(1, nullptr))
+        driver->delivery_errors_.fetch_add(1, std::memory_order_relaxed);
     } else {
-      auto buffer = driver->frames_queued_.front();
-      driver->frames_queued_.pop();
-      if (REXCVAR_GET(audio_mute)) {
-        std::memset(data, 0, len);
-      } else {
-        switch (driver->sdl_device_channels_) {
-          case 2:
-            conversion::sequential_6_BE_to_interleaved_2_LE(data, buffer, channel_samples_, fold,
-                                                            gain);
-            break;
-          case 6:
-            conversion::sequential_6_BE_to_interleaved_6_LE(data, buffer, channel_samples_, mix,
-                                                            gain);
-            break;
-          default:
-            assert_unhandled_case(driver->sdl_device_channels_);
-            break;
-        }
+      const int samples = (std::min(len, additional_amount) + stride - 1) / stride;
+      bytes = samples * stride;
+      const bool onset = driver->ramp_.Missing(data, samples, ch, mute);
+      if (driver->stats_ && driver->started_) {
+        if (onset) driver->gap_count_.fetch_add(1, std::memory_order_relaxed);
+        driver->absent_samples_.fetch_add(samples, std::memory_order_relaxed);
       }
-      if (!SDL_PutAudioStreamData(stream, data, len)) {
-        REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
-        driver->frames_unused_.push(buffer);
-        break;
-      }
-      driver->frames_unused_.push(buffer);
-
-      auto ret = driver->semaphore_->Release(1, nullptr);
-      assert_true(ret);
-      additional_amount -= len;
     }
+    if (!SDL_PutAudioStreamData(stream, data, bytes)) {
+      driver->delivery_errors_.fetch_add(1, std::memory_order_relaxed);
+      break;
+    }
+    additional_amount -= bytes;
   }
-  SDL_stack_free(data);
 }
 
 }  // namespace rex::audio::sdl

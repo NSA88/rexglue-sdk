@@ -11,10 +11,10 @@
 
 #pragma once
 
-#include <mutex>
+#include <chrono>
+#include "frame_pipe.h"
+#include "gap_ramp.h"
 #include <memory>
-#include <queue>
-#include <stack>
 
 #include <rex/audio/audio_driver.h>
 #include <rex/audio/clocked_audio_sink.h>
@@ -50,9 +50,15 @@ class SDLAudioDriver : public AudioDriver {
   static const uint32_t channel_samples_ = 256;
   static const uint32_t frame_samples_ = frame_channels_ * channel_samples_;
   static const uint32_t frame_size_ = sizeof(float) * frame_samples_;
-  std::queue<float*> frames_queued_ = {};
-  std::stack<float*> frames_unused_ = {};
-  std::mutex frames_mutex_ = {};
+  FramePipe pipe_;
+  GapRamp ramp_;
+  std::atomic<uint32_t> gap_count_{0}, absent_samples_{0}, delivery_errors_{0};
+  std::atomic<uint32_t> longest_device_gap_us_{0};
+  bool started_ = false, stats_ = false;
+  std::chrono::steady_clock::time_point last_submit_{}, last_report_{}, last_callback_{};
+  uint32_t submissions_ = 0, loud_ = 0, max_submit_us_ = 0, dropped_ = 0;
+  float peak_ = 0;
+  void Report(const float* samples);
 };
 
 }  // namespace rex::audio::sdl

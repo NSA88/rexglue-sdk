@@ -65,6 +65,7 @@ class InputSystem : public system::IInputSystem {
   std::vector<std::unique_ptr<InputDriver>> drivers_;
 
   std::unique_ptr<DeviceAssignment> assignment_;
+  std::unique_ptr<struct N6Join> n6_join_;
   ActiveDeviceTracker active_devices_;
 
   // Ordered by ordinal. Ordinals are never recycled, so unplugging pad one

@@ -50,6 +50,9 @@
 #include <rex/math.h>
 #include <rex/types.h>
 #include <rex/ui/vulkan/util.h>
+#include <rex/ui/vulkan/instance.h>
+#include "../../n1_vblank.h"
+#include "n8_driver_cache.h"
 
 REXCVAR_DEFINE_INT32(
     vulkan_pipeline_creation_threads, -1, "GPU/Vulkan",
@@ -365,6 +368,30 @@ bool VulkanPipelineCache::Initialize() {
         "async placeholder hot-swap will be unavailable");
   }
 
+  // Let the driver reuse compilation work across the warm-up queue and
+  // later guest draws. Zero flags request Vulkan's internal synchronization.
+  const bool use_driver_cache = !n1_vblank::Enabled("FABLE_N1_NO_DRIVER_CACHE");
+  const auto get_proc = vulkan_device->vulkan_instance()->functions().vkGetDeviceProcAddr;
+  const auto device = vulkan_device->device();
+  if (use_driver_cache && get_proc && !n1_driver_cache_) {
+    const auto create = reinterpret_cast<PFN_vkCreatePipelineCache>(
+        get_proc(device, "vkCreatePipelineCache"));
+    n1_destroy_cache_ = reinterpret_cast<PFN_vkDestroyPipelineCache>(
+        get_proc(device, "vkDestroyPipelineCache"));
+    if (create && n1_destroy_cache_) {
+      VkPipelineCacheCreateInfo info{};
+      info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+      VkPipelineCache candidate = VK_NULL_HANDLE;
+      const VkResult rc = create(device, &info, nullptr, &candidate);
+      if (rc == VK_SUCCESS) {
+        n1_driver_cache_ = candidate;
+      } else {
+        REXGPU_WARN("[n1-driver] cache unavailable rc={} (using original path)", int(rc));
+      }
+    }
+  }
+  REXGPU_INFO("[n1-driver] requested={} active={}", int(use_driver_cache),
+              int(n1_driver_cache_ != VK_NULL_HANDLE));
   uint32_t logical_processor_count = rex::thread::logical_processor_count();
   if (!logical_processor_count) {
     logical_processor_count = 6;
@@ -395,6 +422,90 @@ bool VulkanPipelineCache::Initialize() {
   return true;
 }
 
+namespace {
+n8::Identity N8Identity(const ui::vulkan::VulkanDevice* dev) {
+  VkPhysicalDeviceProperties props{};
+  dev->vulkan_instance()->functions().vkGetPhysicalDeviceProperties(dev->physical_device(), &props);
+  n8::Identity id{props.driverVersion,props.vendorID,props.deviceID,{}};
+  std::memcpy(id.uuid,props.pipelineCacheUUID,VK_UUID_SIZE);
+  return id;
+}
+}  // namespace
+
+void VulkanPipelineCache::N8Open(const std::filesystem::path& root, uint32_t title) {
+  const auto* dev = command_processor_.GetVulkanDevice();
+  auto id = N8Identity(dev);
+  n8_base_ = root / "n8" / fmt::format("{:08X}-{:04X}-{:04X}-{:08X}",
+                                        title,id.vendor,id.device,id.driver);
+  {
+    std::lock_guard guard(n8_cost_mutex_);
+    n8_costs_.clear();
+    // Hints only. Even a stale hint can only change the order of validated jobs.
+    std::ifstream in(n8_base_ / "costs.txt");
+    uint64_t hash;
+    uint32_t cost;
+    for (size_t i=0; i<2048 && (in >> std::hex >> hash >> std::dec >> cost); ++i)
+      n8_costs_[hash] = std::min(cost,60000u);
+    REXGPU_INFO("[n8-vk] enabled=1 learned={} driver={:08X}",n8_costs_.size(),id.driver);
+  }
+  if (!n1_driver_cache_) return;
+  auto bytes = n8::Read(n8_base_ / "device.cache",id);
+  if (bytes.empty()) return;
+  const auto proc = dev->vulkan_instance()->functions().vkGetDeviceProcAddr;
+  auto create = reinterpret_cast<PFN_vkCreatePipelineCache>(proc(dev->device(),"vkCreatePipelineCache"));
+  auto merge = reinterpret_cast<PFN_vkMergePipelineCaches>(proc(dev->device(),"vkMergePipelineCaches"));
+  if (!create || !merge) return;
+  VkPipelineCacheCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+  info.initialDataSize = bytes.size();
+  info.pInitialData = bytes.data();
+  VkPipelineCache loaded = VK_NULL_HANDLE;
+  VkResult rc = create(dev->device(),&info,nullptr,&loaded);
+  if (rc == VK_SUCCESS) {
+    rc = merge(dev->device(),n1_driver_cache_,1,&loaded);
+    n1_destroy_cache_(dev->device(),loaded,nullptr);
+  }
+  REXGPU_INFO("[n8-vk] restore_bytes={} result={}",bytes.size(),int(rc));
+}
+
+// Only the joined storage writer takes snapshots. The cache has Vulkan's
+// internal synchronization. A concurrent size change may yield VK_INCOMPLETE;
+// keep the previous good file in that case. No render-thread disk writes.
+void VulkanPipelineCache::N8Checkpoint() {
+  if (n8_base_.empty()) return;
+  std::error_code ec;
+  std::filesystem::create_directories(n8_base_,ec);
+  if (ec) return;
+  std::vector<std::pair<uint64_t,uint32_t>> costs;
+  {
+    std::lock_guard guard(n8_cost_mutex_);
+    costs.assign(n8_costs_.begin(),n8_costs_.end());
+  }
+  if (!costs.empty()) {
+    std::sort(costs.begin(),costs.end(),[](const auto& a,const auto& b){return a.second>b.second;});
+    std::ofstream file(n8_base_ / "costs.tmp",std::ios::trunc);
+    for (size_t i=0; i<std::min<size_t>(2048,costs.size()); ++i)
+      file << std::hex << costs[i].first << ' ' << std::dec << costs[i].second << '\n';
+    file.close();
+    if (file) std::filesystem::rename(n8_base_ / "costs.tmp",n8_base_ / "costs.txt",ec);
+  }
+  if (!n1_driver_cache_) return;
+  auto* dev = command_processor_.GetVulkanDevice();
+  auto get = reinterpret_cast<PFN_vkGetPipelineCacheData>(
+     dev->vulkan_instance()->functions().vkGetDeviceProcAddr(dev->device(),"vkGetPipelineCacheData"));
+  size_t size = 0;
+  if (!get || get(dev->device(),n1_driver_cache_,&size,nullptr)!=VK_SUCCESS ||
+      size>n8::kLimit || size<=sizeof(VkPipelineCacheHeaderVersionOne)) {
+    REXGPU_INFO("[n8-vk] metadata_only size={} learned={}",size,costs.size());
+    return;
+  }
+  std::vector<uint8_t> bytes(size);
+  if (get(dev->device(),n1_driver_cache_,&size,bytes.data())!=VK_SUCCESS || size>bytes.size()) return;
+  bytes.resize(size);
+  const bool saved = n8::Write(n8_base_ / "device.cache",N8Identity(dev),bytes);
+  REXGPU_INFO("[n8-vk] snapshot_bytes={} saved={} learned={}",size,saved,costs.size());
+}
+
 void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_root,
                                                   uint32_t title_id, bool blocking) {
   ShutdownShaderStorage();
@@ -404,6 +515,8 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   }
 
   auto shader_storage_root = cache_root / "shaders";
+  n8_enabled_ = title_id == 0x4D5307F1 && n1_vblank::Enabled("FABLE_N8_VULKAN");
+  if (n8_enabled_) N8Open(shader_storage_root,title_id);
   auto shader_storage_shareable_root = shader_storage_root / "shareable";
   if (!std::filesystem::exists(shader_storage_shareable_root)) {
     if (!std::filesystem::create_directories(shader_storage_shareable_root)) {
@@ -496,6 +609,20 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
         }
       }
       pipeline_stored_descriptions.resize(pipeline_storage_kept_count);
+      if (title_id == 0x4D5307F1 && n1_vblank::Enabled("FABLE_N6_CACHE")) {
+        // Start measured, expensive variants first on the startup workers.
+        // Leave the disk layout and validation order alone.
+        auto first = pipeline_stored_descriptions.begin();
+        auto last = pipeline_stored_descriptions.end();
+        auto hot = std::find_if(first, last, [](const PipelineStoredDescription& p) {
+          return p.description_hash == 0x2C4C0FA7D37600E5ull &&
+                 p.description.vertex_shader_hash == 0xD5E12A97B3A84881ull &&
+                 p.description.pixel_shader_hash == 0x686DE15FC84D8B73ull;
+        });
+        REXGPU_INFO("[n6-cache] validated={} N5_slow_variant={}", pipeline_storage_kept_count,
+                    hot != last);
+        if (hot != last && hot != first) std::rotate(first, hot, hot + 1);
+      }
       if (pipeline_storage_skipped_unsupported_count || pipeline_storage_skipped_corrupted_count) {
         REXGPU_INFO(
             "VulkanPipelineCache: Pipeline storage filtering kept {} descriptions (skipped {} "
@@ -595,6 +722,20 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   // Create the pipelines.
   std::vector<PipelineCreationArguments> pipeline_creations;
   pipeline_creations.reserve(pipeline_stored_descriptions.size());
+  if (n8_enabled_) {
+    pipelines_.reserve(pipelines_.size()+pipeline_stored_descriptions.size()+128);
+    std::lock_guard guard(n8_cost_mutex_);
+    auto cost = [this](const PipelineStoredDescription& row) {
+      const uint64_t hash = row.description_hash;
+      auto found = n8_costs_.find(hash);
+      return found == n8_costs_.end() ? 0u : found->second;
+    };
+    std::stable_sort(pipeline_stored_descriptions.begin(),pipeline_stored_descriptions.end(),
+       [&](const auto& a, const auto& b) {return cost(a)>cost(b);});
+    REXGPU_INFO("[n8-vk] prioritized={} validated={}",
+      std::count_if(pipeline_stored_descriptions.begin(),pipeline_stored_descriptions.end(),
+        [&](const auto& p){return cost(p)>0;}),pipeline_stored_descriptions.size());
+  }
   for (const PipelineStoredDescription& pipeline_stored_description :
        pipeline_stored_descriptions) {
     const PipelineDescription& pipeline_description = pipeline_stored_description.description;
@@ -625,6 +766,8 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
                                    : pipeline_description.depth_write_enable != 0;
     creation_arguments.priority = pipeline_util::CalculatePipelinePriority(
         bound_rts, shader_writes_color_targets, shader_writes_depth);
+    creation_arguments.n8_track = n8_enabled_;
+    creation_arguments.n8_prewarm = true;
     pipeline_creations.push_back(creation_arguments);
   }
 
@@ -746,6 +889,7 @@ void VulkanPipelineCache::ShutdownShaderStorage() {
     shader_storage_file_flush_needed_ = false;
   }
 
+  n8_base_.clear();
   shader_storage_cache_root_.clear();
   shader_storage_title_id_ = 0;
 }
@@ -768,13 +912,15 @@ void VulkanPipelineCache::EndSubmission() {
 
   if (!creation_threads_.empty()) {
     bool startup_loading = false;
+    bool has_work = false;
     {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       startup_loading = startup_loading_;
+      has_work = !creation_queue_.empty() || creation_threads_busy_ != 0;
     }
     if (startup_loading) {
       creation_request_cond_.notify_one();
-    } else {
+    } else if (has_work) {
       // Help worker threads on the processor thread to reduce warm-up latency.
       CreateQueuedPipelinesOnProcessorThread();
       bool await_creation_completion_event;
@@ -795,7 +941,20 @@ void VulkanPipelineCache::EndSubmission() {
     }
   }
 
+  if (n8_enabled_ && n8_probes_ >= 100000) {
+    REXGPU_INFO("[n8-reuse] hits={} probes={} new={}",n8_hits_,n8_probes_,n8_misses_);
+    n8_hits_=n8_probes_=n8_misses_=0;
+  }
   ProcessDeferredPipelineDestructions(false);
+}
+
+std::string VulkanPipelineCache::DriverCacheReport() const {
+  // Cumulative worker time can exceed wall time. It is not a cache hit count.
+  return fmt::format("\n[n1-pipelines] active={} created_calls={} total_us={} failed={}",
+      int(n1_driver_cache_ != VK_NULL_HANDLE),
+      n1_driver_calls_.load(std::memory_order_relaxed),
+      n1_driver_us_.load(std::memory_order_relaxed),
+      n1_driver_failures_.load(std::memory_order_relaxed));
 }
 
 void VulkanPipelineCache::Shutdown() {
@@ -831,7 +990,13 @@ void VulkanPipelineCache::Shutdown() {
 
   ProcessDeferredPipelineDestructions(true);
 
+  if (n1_driver_cache_) {
+    n1_destroy_cache_(device, n1_driver_cache_, nullptr);
+    n1_driver_cache_ = VK_NULL_HANDLE;
+    n1_destroy_cache_ = nullptr;
+  }
   // Destroy all pipelines.
+  std::fill_n(n8_recent_,128,nullptr);
   last_pipeline_ = nullptr;
   for (const auto& pipeline_pair : pipelines_) {
     VkPipeline pipeline = pipeline_pair.second.pipeline.load(std::memory_order_acquire);
@@ -1127,20 +1292,26 @@ bool VulkanPipelineCache::ConfigurePipeline(
     }
   }
 
-  bool use_async = REXCVAR_GET(async_shader_compilation) && !creation_threads_.empty() &&
-                   pixel_shader && placeholder_pixel_shader_ != VK_NULL_HANDLE;
-  uint8_t async_priority = pipeline_util::kPriorityLowest;
-  if (use_async) {
-    uint32_t bound_rts =
-        pipeline_util::GetBoundRTMaskFromNormalizedColorMask(normalized_color_mask);
-    uint32_t shader_writes_color_targets =
-        pixel_shader ? pixel_shader->shader().writes_color_targets() : 0;
-    bool shader_writes_depth = pixel_shader ? pixel_shader->shader().writes_depth()
-                                            : normalized_depth_control.z_write_enable != 0;
-    async_priority = pipeline_util::CalculatePipelinePriority(
-        bound_rts, shader_writes_color_targets, shader_writes_depth);
+  // The immediate last draw is handled above. Material batches regularly
+  // alternate between states. A hash collision must never change the draw.
+  N8Entry** slot = nullptr;
+  if (n8_enabled_) {
+    ++n8_probes_;
+    slot = &n8_recent_[description.GetHash() & 127];
+    N8Entry* cached = *slot;
+    if (cached && cached->first == description) {
+      VkPipeline handle = cached->second.pipeline.load(std::memory_order_acquire);
+      auto* layout = cached->second.pipeline_layout.load(std::memory_order_acquire);
+      if (handle && layout) {
+        last_pipeline_ = cached;
+        ++n8_hits_;
+        pipeline_out = handle;
+        pipeline_layout_out = layout;
+        if (pipeline_handle_out) *pipeline_handle_out = &cached->second;
+        return true;
+      }
+    }
   }
-
   auto it = pipelines_.find(description);
   if (it != pipelines_.end()) {
     VkPipeline found_pipeline = it->second.pipeline.load(std::memory_order_acquire);
@@ -1154,6 +1325,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
     }
     const PipelineLayoutProvider* found_pipeline_layout =
         it->second.pipeline_layout.load(std::memory_order_acquire);
+    if (slot) *slot = &*it;
     last_pipeline_ = &*it;
     pipeline_out = found_pipeline;
     pipeline_layout_out = found_pipeline_layout;
@@ -1172,6 +1344,25 @@ bool VulkanPipelineCache::ConfigurePipeline(
     return false;
   }
 
+  // Calculate queue priority only on a miss. If the draw must wait for
+  // the real pipeline immediately, do not compile a discard-only graphics
+  // pipeline first. A previously queued job still uses the normal wait path.
+  const bool use_async = REXCVAR_GET(async_shader_compilation) &&
+                         !REXCVAR_GET(async_pipeline_wait) && !creation_threads_.empty() &&
+                         pixel_shader && placeholder_pixel_shader_ != VK_NULL_HANDLE;
+  uint8_t async_priority = pipeline_util::kPriorityLowest;
+  if (use_async) {
+    uint32_t bound_rts =
+        pipeline_util::GetBoundRTMaskFromNormalizedColorMask(normalized_color_mask);
+    uint32_t shader_writes_color_targets =
+        pixel_shader ? pixel_shader->shader().writes_color_targets() : 0;
+    bool shader_writes_depth = pixel_shader ? pixel_shader->shader().writes_depth()
+                                            : normalized_depth_control.z_write_enable != 0;
+    async_priority = pipeline_util::CalculatePipelinePriority(
+        bound_rts, shader_writes_color_targets, shader_writes_depth);
+  }
+
+  creation_arguments_real.n8_track = n8_enabled_;
   bool queued_async_creation = false;
   if (use_async) {
     creation_arguments_real.priority = async_priority;
@@ -1212,6 +1403,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
     }
     storage_write_request_cond_.notify_all();
   }
+  if (slot) { *slot = &pipeline; ++n8_misses_; }
   last_pipeline_ = &pipeline;
   pipeline_out = pipeline.second.pipeline.load(std::memory_order_acquire);
   pipeline_layout_out = pipeline.second.pipeline_layout.load(std::memory_order_acquire);
@@ -1241,11 +1433,13 @@ void VulkanPipelineCache::GetPipelineAndLayoutByHandle(
     return;
   }
   const auto* pipeline = reinterpret_cast<const Pipeline*>(handle);
-  pipeline_out = pipeline->pipeline.load(std::memory_order_acquire);
-  pipeline_layout_out = pipeline->pipeline_layout.load(std::memory_order_acquire);
+  // Publishing a completed async job stores its pipeline/layout before
+  // releasing the placeholder flag. Acquire that flag before the two handles.
   if (is_placeholder_out) {
     *is_placeholder_out = pipeline->is_placeholder.load(std::memory_order_acquire);
   }
+  pipeline_out = pipeline->pipeline.load(std::memory_order_acquire);
+  pipeline_layout_out = pipeline->pipeline_layout.load(std::memory_order_acquire);
 }
 
 bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& translator,
@@ -3045,11 +3239,11 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
   // be created from the disk storage.
 
   if (creation_arguments.pixel_shader) {
-    REXGPU_INFO("Creating graphics pipeline state with VS {:016X}, PS {:016X}",
+    REXGPU_DEBUG("Creating graphics pipeline state with VS {:016X}, PS {:016X}",
                 creation_arguments.vertex_shader->shader().ucode_data_hash(),
                 creation_arguments.pixel_shader->shader().ucode_data_hash());
   } else {
-    REXGPU_INFO("Creating graphics pipeline state with VS {:016X}",
+    REXGPU_DEBUG("Creating graphics pipeline state with VS {:016X}",
                 creation_arguments.vertex_shader->shader().ucode_data_hash());
   }
 
@@ -3504,8 +3698,30 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
   if (!creating_placeholder) {
     CountFrameEvent(g_frame_events.pipelines_created);
   }
-  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
+  const auto build_started = std::chrono::steady_clock::now();
+  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, n1_driver_cache_, 1,
                                                          &pipeline_create_info, nullptr, &pipeline);
+  const auto build_us = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - build_started).count();
+  n1_driver_calls_.fetch_add(1, std::memory_order_relaxed);
+  n1_driver_us_.fetch_add(uint64_t(build_us), std::memory_order_relaxed);
+  if (create_result != VK_SUCCESS) n1_driver_failures_.fetch_add(1, std::memory_order_relaxed);
+  const auto build_ms = build_us / 1000;
+  if (build_ms >= 40 && !creating_placeholder && create_result == VK_SUCCESS &&
+      creation_arguments.n8_track) {
+    const auto key = description.GetHash();
+    {
+      std::lock_guard guard(n8_cost_mutex_);
+      auto& cost = n8_costs_[key];
+      cost = std::max(cost,uint32_t(std::min<int64_t>(build_ms,60000)));
+    }
+    REXGPU_INFO("[n8-build] key={:016X} ms={} pass={:08X} prewarm={}", key,build_ms,
+                description.render_pass_key.key,creation_arguments.n8_prewarm);
+  }
+  if (build_ms >= 40) {
+    REXGPU_INFO("[vk-build] ms={} placeholder={} vs={:016X} ps={:016X}", build_ms,
+                creating_placeholder, description.vertex_shader_hash, description.pixel_shader_hash);
+  }
   if (create_result != VK_SUCCESS) {
     uint64_t ps_hash = creation_arguments.pixel_shader
                            ? creation_arguments.pixel_shader->shader().ucode_data_hash()
@@ -3708,17 +3924,29 @@ void VulkanPipelineCache::StorageWriteThread() {
 
   bool flush_shaders = false;
   bool flush_pipelines = false;
-
+  using Clock = std::chrono::steady_clock;
+  bool dirty = n8_enabled_;
+  auto next = Clock::now();
   while (true) {
+    if (dirty && Clock::now() >= next) {
+      N8Checkpoint();
+      dirty = false;
+      next = Clock::now() + std::chrono::seconds(60);
+    }
     if (flush_shaders) {
       flush_shaders = false;
       assert_not_null(shader_storage_file_);
-      fflush(shader_storage_file_);
+      if (fflush(shader_storage_file_) != 0 || ferror(shader_storage_file_)) {
+        REXGPU_ERROR("[n6-cache] shader storage write failed");
+      }
     }
     if (flush_pipelines) {
       flush_pipelines = false;
+      dirty = n8_enabled_;
       assert_not_null(pipeline_storage_file_);
-      fflush(pipeline_storage_file_);
+      if (fflush(pipeline_storage_file_) != 0 || ferror(pipeline_storage_file_)) {
+        REXGPU_ERROR("[n6-cache] pipeline storage write failed");
+      }
     }
 
     const Shader* shader = nullptr;
@@ -3726,9 +3954,8 @@ void VulkanPipelineCache::StorageWriteThread() {
     bool write_pipeline = false;
     {
       std::unique_lock<std::mutex> lock(storage_write_request_lock_);
-      if (storage_write_thread_shutdown_) {
-        return;
-      }
+      // ShutdownShaderStorage joins this worker before releasing the files
+      // or shaders. Drain pending records before acknowledging shutdown.
       if (!storage_write_shader_queue_.empty()) {
         shader = storage_write_shader_queue_.front();
         storage_write_shader_queue_.pop_front();
@@ -3746,7 +3973,16 @@ void VulkanPipelineCache::StorageWriteThread() {
         flush_pipelines = true;
       }
       if (!shader && !write_pipeline) {
-        storage_write_request_cond_.wait(lock);
+        // Taking a flush flag IS work. Waiting here used to postpone the
+        // final flush until an unrelated pipeline arrived.
+        if (flush_shaders || flush_pipelines) continue;
+        if (storage_write_thread_shutdown_) {
+          lock.unlock();
+          if (n8_enabled_) N8Checkpoint();
+          return;
+        }
+        if (dirty) storage_write_request_cond_.wait_until(lock,next);
+        else storage_write_request_cond_.wait(lock);
         continue;
       }
     }

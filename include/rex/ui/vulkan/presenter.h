@@ -414,6 +414,9 @@ class VulkanPresenter final : public Presenter {
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkExtent2D swapchain_extent = {};
     bool swapchain_is_fifo = false;
+    // Accessed only by the serialized paint path.
+    uint64_t presented_guest_submission = 0;
+    uint64_t guest_presented_at_ms = 0;
     std::vector<VkImage> swapchain_images;
     std::vector<SwapchainFramebuffer> swapchain_framebuffers;
   };
