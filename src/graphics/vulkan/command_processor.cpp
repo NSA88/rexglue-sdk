@@ -58,6 +58,7 @@
 #include "../fable2/fable2_draw_hacks.h"
 #include "completed_queries.h"
 #include "light_probe.h"
+#include "edge_burst.h"
 #include "n1_index_binding.h"
 #include "n3_vertex_batch.h"
 #include "n5_float_constants.h"
@@ -143,6 +144,7 @@ namespace {
 // replays them unchanged, including across incremental PublishSubmitJob calls.
 thread_local n1::IndexBinding<VkBuffer> n1_index_binding;
 thread_local LightProbe light_probe;
+thread_local EdgeBurst edge_burst;
 thread_local std::array<uint32_t, 4> uploaded_light_color{};
 thread_local bool uploaded_light_valid = false;
 thread_local n3::VertexStats n3_vertices;
@@ -2285,6 +2287,7 @@ bool VulkanCommandProcessor::SetupContext() {
   occlusion_query_resources_available_ = InitializeOcclusionQueryResources();
   uploaded_light_valid = false;
   light_probe.Open(vulkan_device);
+  if (light_probe.enabled()) edge_burst.Configure();
 
   // Just not to expose uninitialized memory.
   std::memset(&system_constants_, 0, sizeof(system_constants_));
@@ -2313,6 +2316,7 @@ void VulkanCommandProcessor::ShutdownContext() {
   n1_index_binding.Reset(false);
   if (n6_batch.owner == this) n6_batch = {};
   InvalidateAllVertexBufferResidency();
+  edge_burst.Close();
   light_probe.Close(GetVulkanDevice(), submission_completed_);
   ShutdownOcclusionQueryResources();
 
@@ -2943,7 +2947,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   uint32_t display_width = std::max(uint32_t(1), uint32_t(video_mode.display_width));
   uint32_t display_height = std::max(uint32_t(1), uint32_t(video_mode.display_height));
 
-  presenter->RefreshGuestOutput(
+  const uint64_t edge_frame = frame_current_;
+  const bool refreshed = presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, guest_output_width, guest_output_height, frontbuffer_format, swap_texture_view,
        swap_post_effect,
@@ -3501,6 +3506,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
         EndSubmission(true);
         return true;
       });
+
+  if (refreshed) edge_burst.OnFrame<ui::RawImage>(*presenter, edge_frame);
 
   // End the frame even if did not present for any reason (the image refresher
   // was not called), to prevent leaking per-frame resources.
@@ -4948,6 +4955,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     light.request_us = uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(
         request_end - request_start).count());
     light.ambient = regs[XE_GPU_REG_SHADER_CONSTANT_256_X + 20 * 4 + 3];
+    if (probe_halo) {
+      // Draw records have no swap counters. Preserve the active sampler and guest
+      // size, filter and LOD inputs for the halo's single texture in slot 13.
+      const auto fetch = regs.GetTextureFetch(13);
+      light.counters[0] = current_samplers_pixel_.size() == 1
+                              ? current_samplers_pixel_[0].first.value : UINT32_MAX;
+      light.counters[1] = fetch.dword_2;
+      light.counters[2] = fetch.dword_3;
+      light.counters[3] = fetch.dword_4;
+    }
     light.depth = regs[XE_GPU_REG_RB_DEPTHCONTROL];
     light.blend = regs[XE_GPU_REG_RB_BLENDCONTROL0];
     light.color = regs[XE_GPU_REG_RB_COLORCONTROL];
