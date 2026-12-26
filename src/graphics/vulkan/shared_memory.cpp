@@ -41,6 +41,7 @@ REXCVAR_DEFINE_BOOL(vulkan_shared_memory_upload_first, false, "GPU/Vulkan",
                     "submission at its beginning instead of interrupting the render pass");
 
 namespace rex::graphics::vulkan {
+thread_local uint32_t staged_page_rechecks = 0;
 namespace {
 
 bool DeferMainUploads() {
@@ -449,7 +450,10 @@ bool VulkanSharedMemory::UploadRanges(
             [this](uint32_t first, uint32_t count) {
               return IsVertexRangeResident(first << page_size_log2(), count << page_size_log2());
             },
-            [this](uint32_t page) -> uint64_t& { return page_content_hash(page); });
+            [this](uint32_t page) -> uint64_t& {
+              ++staged_page_rechecks;
+              return page_content_hash(page);
+            });
       }
       run_start += upload_buffer_pages;
       run_length -= upload_buffer_pages;

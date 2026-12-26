@@ -2808,7 +2808,13 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
 void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
   REX_FRAME_ZONE(kSwap);
-  light_probe.Swap(frame_current_);
+  if (light_probe.enabled()) {
+    extern thread_local uint32_t staged_page_rechecks;
+    light_probe.Swap(frame_current_, staged_page_rechecks,
+                     uint32_t(g_frame_events.texture_loads_raced.load(std::memory_order_relaxed)),
+                     uint32_t(g_frame_events.rt_transfers_to_depth.load(std::memory_order_relaxed)));
+    staged_page_rechecks = 0;
+  }
   SCOPE_profile_cpu_f("gpu");
   SetGpuTimeCategory(kGpuTimeOther);
   vertex_buffers_in_sync_[0] = 0;
@@ -4935,6 +4941,26 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // and a host transfer may also enter the render pass without a guest draw.
   if (active_occlusion_query_.valid) BeginGuestDrawQuery();
 
+  if (light_probe.enabled()) {
+    if (!normalized_color_mask && normalized_depth_control.z_enable &&
+        normalized_depth_control.z_write_enable) {
+      light_probe.DepthPass(regs.Get<reg::RB_SURFACE_INFO>().surface_pitch,
+                            primitive_processing_result.host_draw_vertex_count);
+    }
+    uint32_t inputs = used_texture_mask, slot;
+    while (rex::bit_scan_forward(inputs, &slot)) {
+      inputs &= inputs - 1;
+      const auto fetch = regs.GetTextureFetch(slot);
+      if (fetch.dimension != xenos::DataDimension::k2DOrStacked) continue;
+      const auto format = fetch.format;
+      if (format == xenos::TextureFormat::k_24_8 || format == xenos::TextureFormat::k_24_8_FLOAT ||
+          format == xenos::TextureFormat::k_16_16_16_16_FLOAT ||
+          (format == xenos::TextureFormat::k_8_8_8_8 && !fetch.size_2d.height)) {
+        light_probe.Sample(uint32_t(format), fetch.size_2d.width + 1, fetch.size_2d.height + 1,
+                           fetch.base_address, texture_cache_->IsActiveTextureBindingValid(slot));
+      }
+    }
+  }
   auto begin_light = [&]() {
     if (!probe_effect) return false;
     LightProbe::Draw light{};

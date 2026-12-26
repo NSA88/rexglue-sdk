@@ -81,9 +81,37 @@ class LightProbe {
     return false;
   }
 
-  void Swap(uint64_t frame) {
+  // Local counters only. A depth-only draw is not necessarily a shadow caster.
+  // Summarize actual pass inputs without inserting additional queries.
+  void DepthPass(uint32_t pitch, uint32_t vertices) {
+    ++inputs_.vertices;
+    inputs_.texture += vertices;
+    inputs_.bound = inputs_.bound > pitch ? inputs_.bound : pitch;
+  }
+  void Sample(uint32_t format, uint32_t width, uint32_t height, uint32_t page, bool bound) {
+    if (format == 22 || format == 23) {
+      ++inputs_.depth;
+      inputs_.rgba[0] += !bound;
+      if (width == height) ++inputs_.rgba[1];
+      inputs_.other_pages[0] |= 1u << (page % 32);
+      inputs_.mask = inputs_.mask > width ? inputs_.mask : width;
+    } else if (format == 32 && height > 1) {
+      ++inputs_.blend;
+      inputs_.rgba[2] += !bound;
+    } else if ((format == 32 || format == 6) && height == 1) {
+      ++inputs_.color;
+      inputs_.rgba[3] += !bound;
+    }
+  }
+  void Swap(uint64_t frame, uint32_t rechecks = 0, uint32_t races = 0,
+            uint32_t depth_transfers = 0) {
     if (!enabled()) return;
-    Draw summary{};
+    Draw summary = inputs_;
+    inputs_ = {};
+    summary.pass = rechecks;
+    summary.other_pages[1] = races;
+    summary.other_pages[2] = depth_transfers;
+    summary.ambient = 0x4C495431;  // LIT1
     summary.frame = frame;
     summary.counters[0] = particle_draws_;
     summary.counters[1] = particle_vertices_;
@@ -175,6 +203,7 @@ class LightProbe {
   VkQueryPool pool_ = VK_NULL_HANDLE;
   unsigned char* view_ = nullptr;
   uint32_t particle_vertices_ = 0, particle_draws_ = 0, skipped_tiles_ = 0, dropped_ = 0, lines_ = 0;
+  Draw inputs_{};
   bool armed_ = false;
 };
 }  // namespace rex::graphics::vulkan
