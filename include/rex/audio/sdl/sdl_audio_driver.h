@@ -12,6 +12,7 @@
 #pragma once
 
 #include <chrono>
+#include <rex/audio/downmix.h>
 #include "frame_pipe.h"
 #include "gap_ramp.h"
 #include <memory>
@@ -52,6 +53,10 @@ class SDLAudioDriver : public AudioDriver {
   static const uint32_t frame_size_ = sizeof(float) * frame_samples_;
   FramePipe pipe_;
   GapRamp ramp_;
+  OutputMix output_mix_{};
+  uint32_t mix_version_ = 0;
+  std::array<float, 6> channel_peak_{};
+  uint32_t invalid_samples_ = 0;
   std::atomic<uint32_t> gap_count_{0}, absent_samples_{0}, delivery_errors_{0};
   std::atomic<uint32_t> longest_device_gap_us_{0};
   bool started_ = false, stats_ = false;

@@ -10,6 +10,8 @@ add_executable(unit_tests
     core/frame_recorder_test.cpp
     core/vfs_overwrite_test.cpp
     audio/frame_pipe_test.cpp
+    audio/transfer_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/audio/downmix.cpp
     graphics/index_buffer_binding_test.cpp
     graphics/n3_vertex_batch_test.cpp
     graphics/hdr_output_test.cpp

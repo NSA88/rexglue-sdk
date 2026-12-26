@@ -20,6 +20,7 @@
 #include <rex/assert.h>
 #include <rex/audio/conversion.h>
 #include <rex/audio/downmix.h>
+#include <rex/audio/flow.h>
 #include <rex/audio/flags.h>
 #include <rex/audio/sdl/sdl_audio_driver.h>
 #include <rex/cvar.h>
@@ -52,6 +53,8 @@ SDLAudioDriver::~SDLAudioDriver() = default;
 bool SDLAudioDriver::Initialize() {
   const char* trace = std::getenv("FABLE2_AUDIO_STATS");
   stats_ = trace && std::string_view(trace) == "1";
+  if (stats_)
+    flow::enabled.store(true, std::memory_order_relaxed);
   if (InitializeDevice()) return true;
   // Release only this driver's partial SDL resources. Do not switch the global
   // backend: other clients may still have working devices.
@@ -187,7 +190,13 @@ void SDLAudioDriver::Report(const float* samples) {
     uint32_t be;
     std::memcpy(&be, samples + i, sizeof(be));
     const auto value = std::bit_cast<float>(__builtin_bswap32(be));
-    if (std::isfinite(value)) peak = std::max(peak, std::fabs(value));
+    if (std::isfinite(value)) {
+      auto& channel = channel_peak_[i / channel_samples_];
+      peak = std::max(peak, std::fabs(value));
+      channel = std::max(channel, std::fabs(value));
+    } else {
+      ++invalid_samples_;
+    }
   }
   peak_ = std::max(peak_, peak);
   loud_ += peak > 1e-4f;
@@ -200,6 +209,16 @@ void SDLAudioDriver::Report(const float* samples) {
               peak_, pipe_.Depth(), gap_count_.exchange(0), absent_samples_.exchange(0) / 48.0,
               max_submit_us_ / 1000.0, longest_device_gap_us_.exchange(0) / 1000.0,
               dropped_, delivery_errors_.exchange(0));
+  REXAPU_INFO(
+      "[audio-path] xma_attempts={} split={} decoded={} pcm_blocks={} xma_errors={} "
+      "FL={:.5f} FR={:.5f} C={:.5f} LFE={:.5f} BL={:.5f} BR={:.5f} "
+      "nonfinite={} sdl_frames={}",
+      flow::Take(flow::packets), flow::Take(flow::split), flow::Take(flow::frames),
+      flow::Take(flow::blocks), flow::Take(flow::failures), channel_peak_[0], channel_peak_[1],
+      channel_peak_[2], channel_peak_[3], channel_peak_[4], channel_peak_[5], invalid_samples_,
+      flow::Take(flow::submitted));
+  channel_peak_.fill(0);
+  invalid_samples_ = 0;
   last_report_ = now;
   max_submit_us_ = submissions_ = loud_ = dropped_ = 0;
   peak_ = 0;
@@ -246,9 +265,10 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
   const int len = stride * static_cast<int>(channel_samples_);
   alignas(32) float data[frame_samples_];
   const bool mute = REXCVAR_GET(audio_mute);
-  const StereoFold fold = ch == 2 ? GetStereoFold() : StereoFold{};
-  const SurroundMix mix = ch == 6 ? GetSurroundMix() : SurroundMix{};
-  const float gain = GetOutputGain();
+  TryReadOutputMix(driver->output_mix_, driver->mix_version_);
+  const auto& fold = driver->output_mix_.stereo;
+  const auto& mix = driver->output_mix_.surround;
+  const float gain = driver->output_mix_.gain;
   while (additional_amount > 0) {
     int bytes = len;
     const auto buffer = driver->pipe_.Front();
@@ -278,6 +298,8 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       driver->delivery_errors_.fetch_add(1, std::memory_order_relaxed);
       break;
     }
+    if (buffer && driver->stats_)
+      flow::Count(flow::submitted);
     additional_amount -= bytes;
   }
 }
