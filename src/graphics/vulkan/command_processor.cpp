@@ -4335,6 +4335,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   const uint64_t probe_ps =
       light_probe.enabled() && pixel_shader ? pixel_shader->ucode_data_hash() : 0;
   const bool probe_halo = probe_ps == LightProbe::kHalo;
+  const bool probe_effect = probe_halo || (probe_ps && LightProbe::Particle(probe_ps));
+  using ProbeClock = std::chrono::steady_clock;
+  const auto probe_start = probe_effect ? ProbeClock::now() : ProbeClock::time_point{};
 
   // A frame rendered in two tiles: the first tile's draws cover the second
   // tile's rows as well, and the second tile's draws are dropped. The decision
@@ -4349,7 +4352,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     switch (render_target_cache_->GetTileMergeDrawAction(frame_current_, bin_select_, bin_mask_,
                                                          tile_merge_scissor_bottom_)) {
       case VulkanRenderTargetCache::TileMergeAction::kSkipDraw:
-        if (probe_halo) light_probe.SkipTile();
+        if (probe_effect) light_probe.SkipTile();
         CountFrameEvent(g_frame_events.tile_draws_merged);
         if (g_frame_dump.active) {
           ++g_frame_dump.frame_tile_draws_merged;
@@ -4525,7 +4528,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       vertex_shader->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
   SetGpuTimeCategory(kGpuTimeTextureLoad);
+  const auto request_start = probe_effect ? ProbeClock::now() : ProbeClock::time_point{};
   texture_cache_->RequestTextures(used_texture_mask);
+  const auto request_end = probe_effect ? ProbeClock::now() : ProbeClock::time_point{};
 
   const VulkanPipelineCache::PipelineLayoutProvider* pipeline_layout_provider;
   // Set up the render targets - this may perform dispatches and draws.
@@ -4572,7 +4577,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
     if (!pipeline_ready) {
       frame_used_async_placeholder_pipeline_ = true;
-      if (probe_halo) light_probe.Dropped();
+      if (probe_effect) light_probe.Dropped();
       CountFrameEvent(g_frame_events.draw_failures);
       if (g_frame_dump.active) {
         ++g_frame_dump.frame_draw_failures;
@@ -4924,18 +4929,25 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   if (active_occlusion_query_.valid) BeginGuestDrawQuery();
 
   auto begin_light = [&]() {
-    if (!probe_halo) {
-      if (probe_ps && LightProbe::Particle(probe_ps)) {
-        light_probe.ParticleDraw(primitive_processing_result.host_draw_vertex_count);
-      }
-      return false;
-    }
+    if (!probe_effect) return false;
     LightProbe::Draw light{};
     light.frame = frame_current_;
     light.shader = probe_ps;
     light.vertices = primitive_processing_result.host_draw_vertex_count;
-    light.texture = regs.GetTextureFetch(13).base_address;
-    light.bound = texture_cache_->IsActiveTextureBindingValid(13);
+    if (!probe_halo) light_probe.ParticleDraw(light.vertices);
+    light.mask = used_texture_mask & 0x200f;
+    for (uint32_t slot : {0u, 1u, 2u, 3u, 13u}) {
+      if (!(light.mask & (1u << slot))) continue;
+      const uint32_t page = regs.GetTextureFetch(slot).base_address;
+      if (slot == 0) light.texture = page;
+      else light.other_pages[slot == 13 ? 3 : slot - 1] = page;
+      if (texture_cache_->IsActiveTextureBindingValid(slot)) light.bound |= 1u << slot;
+    }
+    light.prep_us = uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(
+        ProbeClock::now() - probe_start).count());
+    light.request_us = uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(
+        request_end - request_start).count());
+    light.ambient = regs[XE_GPU_REG_SHADER_CONSTANT_256_X + 20 * 4 + 3];
     light.depth = regs[XE_GPU_REG_RB_DEPTHCONTROL];
     light.blend = regs[XE_GPU_REG_RB_BLENDCONTROL0];
     light.color = regs[XE_GPU_REG_RB_COLORCONTROL];
@@ -4998,7 +5010,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                                               command.first_index, 0, 0);
   }
 
-  if (measuring_light) light_probe.End(deferred_command_buffer_);
+  if (measuring_light) {
+    light_probe.End(deferred_command_buffer_);
+    deferred_command_buffer_->SetTimestampCategory(gpu_time_category());
+  }
 
   // Invalidate textures in memexported memory and watch for changes.
   if (!memexport_ranges_.empty()) {
@@ -5931,11 +5946,11 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
                                       submissions_in_flight_fences_awaited_end);
   submission_completed_ += fences_awaited;
   DeliverCompletedOcclusionQueries();
-  light_probe.Drain(GetVulkanDevice(), submission_completed_);
 
   // Add up the GPU time of the completed submissions, per category.
   while (!gpu_timestamp_pending_.empty() &&
          gpu_timestamp_pending_.front().first <= submission_completed_) {
+    const uint64_t serial = gpu_timestamp_pending_.front().first;
     const uint32_t slot = gpu_timestamp_pending_.front().second;
     gpu_timestamp_pending_.pop_front();
     const uint32_t count = gpu_timestamp_counts_[slot];
@@ -5956,7 +5971,10 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
         continue;
       }
       const uint64_t ns = uint64_t(double(timestamps[i + 1] - timestamps[i]) * period);
-      if (categories[i] < kGpuTimeCategoryCount) {
+      if (categories[i] >= LightProbe::kTimingStart && categories[i + 1] == LightProbe::kTimingEnd) {
+        light_probe.Timing(serial, categories[i] - LightProbe::kTimingStart, ns);
+        gpu_category_ns_[kGpuTimeDraw] += ns;
+      } else if (categories[i] < kGpuTimeCategoryCount) {
         gpu_category_ns_[categories[i]] += ns;
       } else if (categories[i] >= kGpuTimePassFirst &&
                  categories[i] < kGpuTimePassFirst + kGpuTimePassSlots) {
@@ -5969,6 +5987,8 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
       }
     }
   }
+
+  light_probe.Drain(GetVulkanDevice(), submission_completed_);
 
   // Reclaim semaphores.
   while (!submissions_in_flight_semaphores_.empty()) {
@@ -6465,7 +6485,8 @@ VulkanCommandProcessor::SubmitJob* VulkanCommandProcessor::AcquireSubmitJob() {
   // Only the guest FPS report consumes these timestamps. Decide per job so a
   // logging toggle leaves submissions already in flight and their slots intact.
   job->timestamp_slot = UINT32_MAX;
-  if (gpu_timestamp_pool_ != VK_NULL_HANDLE && REXCVAR_GET(log_guest_fps)) {
+  if (gpu_timestamp_pool_ != VK_NULL_HANDLE &&
+      (REXCVAR_GET(log_guest_fps) || light_probe.enabled())) {
     job->timestamp_slot = gpu_timestamp_slot_next_;
     n3_pass_window.Begin(job->timestamp_slot);
     gpu_timestamp_slot_next_ = (gpu_timestamp_slot_next_ + 1) % kGpuTimestampSlots;
@@ -6711,10 +6732,13 @@ bool VulkanCommandProcessor::ProcessSubmitJob(SubmitJob& job, bool wait_for_work
   struct TimestampSink : DeferredCommandBuffer::TimestampSink {
     VulkanCommandProcessor& command_processor;
     uint32_t slot;
+    const bool diagnostic_only = !REXCVAR_GET(log_guest_fps);
     explicit TimestampSink(VulkanCommandProcessor& command_processor, uint32_t slot)
         : command_processor(command_processor), slot(slot) {}
     void WriteTimestamp(VkCommandBuffer command_buffer, uint32_t category) override {
       uint32_t& count = command_processor.gpu_timestamp_counts_[slot];
+      if (diagnostic_only && count && category < LightProbe::kTimingEnd &&
+          category != kGpuTimeCategoryCount) return;
       // Keep the last one for the end.
       if (count >= kGpuTimestampsPerSlot - 1 && category != kGpuTimeCategoryCount) {
         return;

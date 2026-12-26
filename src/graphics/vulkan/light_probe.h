@@ -1,6 +1,7 @@
 // Private diagnostic for the Fable II test build. Never writes guest query data.
 #pragma once
 #include <array>
+#include <windows.h>
 #include <bit>
 #include <memory>
 #include <chrono>
@@ -18,20 +19,40 @@ class LightProbe {
     uint32_t vertices, texture, bound, depth, blend, color, pass;
     uint32_t rgba[4];
     uint32_t constant_matches;
-    uint32_t counters[4];
+    uint32_t counters[4];  // Particle draws and vertices, skips, placeholders on swap.
+    uint32_t other_pages[4], mask, prep_us, request_us, ambient;
   };
+  struct Record {
+    Draw draw;
+    int64_t when;
+    int64_t samples;
+    uint64_t gpu_ns;  // UINT64_MAX when either timestamp was unavailable.
+    uint32_t kind, sequence;
+  };
+  static_assert(sizeof(Record) == 144);
+  static constexpr uint32_t kCapacity = 393216;
+  static constexpr uint32_t kTimingEnd = 127, kTimingStart = 128;
+  enum Kind : uint32_t { kSwap = 1, kDraw, kNested, kNoSlot, kUnavailable };
 
   template<class Device>
   void Open(const Device* device) {
-    const char* path = std::getenv("FABLE_LIGHT_LOG");
-    if (!path || !*path) return;
-    file_ = std::fopen(path, "wx");
-    if (!file_) return;
+    wchar_t path[1024]{};
+    const DWORD n = GetEnvironmentVariableW(L"FABLE_FLAME_LOG", path, 1024);
+    if (n < 4 || n >= 1024 || (path[0] != L'D' && path[0] != L'd') ||
+        path[1] != L':' || path[2] != L'\\') return;
+    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0,
+                                    DWORD(sizeof(Record) * kCapacity), nullptr);
+    CloseHandle(file);
+    if (!map) return;
+    view_ = static_cast<unsigned char*>(MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0));
+    CloseHandle(map);
+    if (!view_) return;
     blocks_ = std::make_unique<Block[]>(kBlocks);
-    std::setvbuf(file_, nullptr, _IOFBF, 65536);
-    std::fputs("unix_us,frame,kind,ps,vertices,texture_page,bound,depth,blend,colorcontrol,pass,"
-               "r,g,b,a,constant_matches,samples,particle_draws,particle_vertices,tile_skips,placeholders\n", file_);
-    VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    VkQueryPoolCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
     info.queryType = VK_QUERY_TYPE_OCCLUSION;
     info.queryCount = kBlocks * kSlots;
     if (device->properties().occlusionQueryPrecise &&
@@ -44,13 +65,14 @@ class LightProbe {
   void Close(const Device* device, uint64_t completed) {
     Drain(device, completed);
     if (pool_) device->functions().vkDestroyQueryPool(device->device(), pool_, nullptr);
-    if (file_) std::fclose(file_);
+    if (view_) UnmapViewOfFile(view_);
     *this = LightProbe{};
   }
 
-  bool enabled() const { return file_ && lines_ < 180000; }
+  bool enabled() const { return view_ && lines_ < kCapacity; }
   static bool Particle(uint64_t hash) {
     switch (hash) {
+      case 0x8d2cb9bc0f8d6bdaull:  // Face-me displacement.
       case 0xdbfd88a80edbce36ull: case 0xe60259ee0391a7f2ull: case 0xff19ce696f916e0cull:
       case 0xc300519ec8915346ull: case 0xcdd7d1cc2abd4a34ull: case 0xc14e33dfc80e5e14ull:
       case 0xa753a2072f78f00full: case 0xbb432a3fdce052d6ull: case 0x8a19a725751ab2faull:
@@ -67,9 +89,8 @@ class LightProbe {
     summary.counters[1] = particle_vertices_;
     summary.counters[2] = skipped_tiles_;
     summary.counters[3] = dropped_;
-    Write(summary, "swap", -1, Now());
+    Write(summary, kSwap, -1, Now());
     particle_vertices_ = particle_draws_ = skipped_tiles_ = dropped_ = 0;
-    if (!(frame % 60)) std::fflush(file_);
   }
   void ParticleDraw(uint32_t n) { particle_vertices_ += n; ++particle_draws_; }
   void SkipTile() { ++skipped_tiles_; }
@@ -93,17 +114,25 @@ class LightProbe {
     if (!enabled()) return false;
     armed_ = true;
     if (guest_query || !active_ || active_->used >= kSlots) {
-      Write(entry, guest_query ? "guest" : "unmeasured", -1, Now());
+      Write(entry, guest_query ? kNested : kNoSlot, -1, Now());
       return false;
     }
     const uint32_t slot = active_->used++;
-    active_->rows[slot] = {entry, Now()};
+    active_->rows[slot] = {entry, Now(), UINT64_MAX};
+    commands->SetTimestampCategory(kTimingStart + slot);
     commands->CmdVkBeginQuery(pool_, active_->first + slot, VK_QUERY_CONTROL_PRECISE_BIT);
     return true;
   }
   template<class Commands>
   void End(Commands* commands) {
+    commands->SetTimestampCategory(kTimingEnd);
     commands->CmdVkEndQuery(pool_, active_->first + active_->used - 1);
+  }
+
+  void Timing(uint64_t serial, uint32_t slot, uint64_t ns) {
+    if (!blocks_) return;
+    auto& b = blocks_[serial % kBlocks];
+    if (b.serial == serial && slot < b.used) b.rows[slot].gpu_ns = ns;
   }
 
   template<class Device>
@@ -117,8 +146,8 @@ class LightProbe {
           device->device(), pool_, b.first, b.used, sizeof(uint64_t) * b.used, samples,
           sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
       for (uint32_t i = 0; i < b.used; ++i) {
-        Write(b.rows[i].draw, ok ? "halo" : "unavailable", ok ? int64_t(samples[i]) : -1,
-              b.rows[i].when);
+        Write(b.rows[i].draw, ok ? kDraw : kUnavailable, ok ? int64_t(samples[i]) : -1,
+              b.rows[i].when, b.rows[i].gpu_ns);
       }
       b.used = 0;
     }
@@ -128,16 +157,14 @@ class LightProbe {
     return std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
   }
-  void Write(const Draw& d, const char* kind, int64_t samples, int64_t when) {
+  // Fixed-size local records. No file formatting, explicit flush or resize on the draw thread.
+  void Write(const Draw& d, Kind kind, int64_t samples, int64_t when, uint64_t ns = UINT64_MAX) {
     if (!enabled()) return;
+    Record r{d, when, samples, ns, kind, lines_ + 1};
+    std::memcpy(view_ + size_t(lines_) * sizeof(r), &r, sizeof(r));
     ++lines_;
-    std::fprintf(file_, "%lld,%llu,%s,%016llx,%u,%u,%u,%u,%u,%u,%u,%08x,%08x,%08x,%08x,%u,%lld,%u,%u,%u,%u\n",
-                 (long long)when, (unsigned long long)d.frame, kind, (unsigned long long)d.shader,
-                 d.vertices, d.texture, d.bound, d.depth, d.blend, d.color, d.pass,
-                 d.rgba[0], d.rgba[1], d.rgba[2], d.rgba[3], d.constant_matches, (long long)samples,
-                 d.counters[0], d.counters[1], d.counters[2], d.counters[3]);
   }
-  struct Entry { Draw draw; int64_t when; };
+  struct Entry { Draw draw; int64_t when; uint64_t gpu_ns; };
   struct Block {
     uint64_t serial = 0;
     uint32_t first = 0, used = 0;
@@ -146,7 +173,7 @@ class LightProbe {
   std::unique_ptr<Block[]> blocks_;
   Block* active_ = nullptr;
   VkQueryPool pool_ = VK_NULL_HANDLE;
-  FILE* file_ = nullptr;
+  unsigned char* view_ = nullptr;
   uint32_t particle_vertices_ = 0, particle_draws_ = 0, skipped_tiles_ = 0, dropped_ = 0, lines_ = 0;
   bool armed_ = false;
 };
