@@ -1,7 +1,9 @@
 #include "fable2_skinning.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #if defined(__AVX2__) && defined(__F16C__)
 #include <immintrin.h>
 #endif
@@ -9,6 +11,7 @@
 
 #include <rex/graphics/registers.h>
 #include <rex/graphics/xenos.h>
+#include <rex/logging.h>
 #include <rex/types.h>
 
 namespace rex::graphics::fable2 {
@@ -206,11 +209,44 @@ inline uint32_t PackNormal(float x, float y, float z) {
 }
 #endif
 
-}  // namespace
+using SkinClock = std::chrono::steady_clock;
 
-bool ComputeFable2Skinning(const RegisterFile& regs, memory::Memory& memory,
-                           const Shader& vertex_shader, std::vector<uint8_t>* capture,
-                           uint32_t& written_start, uint32_t& written_length) {
+bool SkinStatsEnabled() {
+  static const bool enabled = [] {
+    const char* setting = std::getenv("FABLE_N8_NPC_STATS");
+    return setting && std::strcmp(setting, "1") == 0;
+  }();
+  return enabled;
+}
+
+// The command processor owns the draw on each thread. Keep the counters local
+// and convert the total once so sub-microsecond calls are not rounded away.
+struct SkinWindow {
+  SkinClock::time_point start;
+  uint64_t calls = 0, vertices = 0, failed = 0;
+  SkinClock::duration total{}, longest{};
+
+  void Record(SkinClock::time_point begin, SkinClock::time_point end, bool ok, uint32_t count) {
+    ++calls;
+    vertices += ok ? count : 0;
+    failed += !ok;
+    total += end - begin;
+    longest = std::max(longest, end - begin);
+    if (end - start < std::chrono::seconds(5)) {
+      return;
+    }
+    const auto us = [](SkinClock::duration dt) {
+      return std::chrono::duration_cast<std::chrono::microseconds>(dt).count();
+    };
+    REXGPU_INFO("[npc-skin] calls={} vertices={} total_us={} max_us={} window_us={} failed={}",
+                calls, vertices, us(total), us(longest), us(end - start), failed);
+    *this = SkinWindow{end};
+  }
+};
+
+bool ComputeSkinningImpl(const RegisterFile& regs, memory::Memory& memory,
+                        const Shader& vertex_shader, std::vector<uint8_t>* capture,
+                        uint32_t& written_start, uint32_t& written_length) {
   const uint32_t constant_base = regs.Get<reg::SQ_VS_CONST>().base;
   const auto is_stream = [&](const xenos::xe_gpu_memexport_stream_t& stream,
                              xenos::ColorFormat format, xenos::Endian128 endian,
@@ -347,6 +383,25 @@ bool ComputeFable2Skinning(const RegisterFile& regs, memory::Memory& memory,
     written_length = uint32_t(output.size());
   }
   return true;
+}
+
+}  // namespace
+
+bool ComputeFable2Skinning(const RegisterFile& regs, memory::Memory& memory,
+                           const Shader& vertex_shader, std::vector<uint8_t>* capture,
+                           uint32_t& written_start, uint32_t& written_length) {
+  // Timings include validation and publication of the CPU result. Diagnostic
+  // capture buffers are not submitted draws and do not enter these totals.
+  const bool measure = !capture && SkinStatsEnabled();
+  const auto begin = measure ? SkinClock::now() : SkinClock::time_point{};
+  const bool ok = ComputeSkinningImpl(regs, memory, vertex_shader, capture, written_start,
+                                      written_length);
+  if (measure) {
+    const auto end = SkinClock::now();
+    static thread_local SkinWindow window{begin};
+    window.Record(begin, end, ok, ok ? written_length / (kOutputDwords * 4) : 0);
+  }
+  return ok;
 }
 
 }  // namespace rex::graphics::fable2

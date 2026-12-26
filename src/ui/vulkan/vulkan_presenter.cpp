@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
@@ -68,6 +69,82 @@ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
 namespace rex {
 namespace ui {
 namespace vulkan {
+
+#if REX_PLATFORM_WIN32
+namespace {
+
+// Main-target paints are serialized by the presenter. Log successful Vulkan
+// queue submissions, not monitor scanout. Never truncate an existing trace.
+class N8PresentTrace {
+ public:
+  N8PresentTrace() {
+    wchar_t enabled[2]{};
+    if (GetEnvironmentVariableW(L"FABLE_N8_NPC_STATS", enabled, 2) != 1 || enabled[0] != L'1') {
+      return;
+    }
+    wchar_t path[1024]{};
+    const DWORD n = GetEnvironmentVariableW(L"FABLE_N8_PRESENT_PATH", path, 1024);
+    if (n < 4 || n >= 1024 || (path[0] != L'D' && path[0] != L'd') || path[1] != L':' ||
+        (path[2] != L'\\' && path[2] != L'/')) {
+      return;
+    }
+    file_ = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file_ == INVALID_HANDLE_VALUE) {
+      return;
+    }
+    constexpr char header[] = "present_index,guest_index,steady_us,unix_us,suboptimal\n";
+    std::memcpy(data_, header, sizeof(header) - 1);
+    used_ = sizeof(header) - 1;
+    last_flush_ = std::chrono::steady_clock::now();
+  }
+
+  ~N8PresentTrace() {
+    if (file_ != INVALID_HANDLE_VALUE) {
+      Flush();
+      if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+    }
+  }
+
+  void Record(uint64_t guest_index, bool suboptimal) {
+    if (file_ == INVALID_HANDLE_VALUE) return;
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    const auto wall = system_clock::now();
+    const auto steady_us = duration_cast<microseconds>(now.time_since_epoch()).count();
+    const auto unix_us = duration_cast<microseconds>(wall.time_since_epoch()).count();
+    const int n = std::snprintf(data_ + used_, sizeof(data_) - used_, "%llu,%llu,%lld,%lld,%d\n",
+                                static_cast<unsigned long long>(++index_),
+                                static_cast<unsigned long long>(guest_index),
+                                static_cast<long long>(steady_us),
+                                static_cast<long long>(unix_us), int(suboptimal));
+    if (n > 0 && size_t(n) < sizeof(data_) - used_) used_ += size_t(n);
+    if (now - last_flush_ >= seconds(1) || sizeof(data_) - used_ < 128) {
+      Flush();
+      last_flush_ = now;
+    }
+  }
+
+ private:
+  void Flush() {
+    if (!used_) return;
+    DWORD written = 0;
+    if (!WriteFile(file_, data_, DWORD(used_), &written, nullptr) || written != used_) {
+      CloseHandle(file_);
+      file_ = INVALID_HANDLE_VALUE;
+    }
+    used_ = 0;
+  }
+
+  HANDLE file_ = INVALID_HANDLE_VALUE;
+  std::chrono::steady_clock::time_point last_flush_{};
+  uint64_t index_ = 0;
+  size_t used_ = 0;
+  char data_[16384];
+};
+
+}  // namespace
+#endif  // REX_PLATFORM_WIN32
 
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
 namespace {
@@ -2226,6 +2303,10 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       paint_context_.presented_guest_submission = actual_submission;
       paint_context_.guest_presented_at_ms = paint_ms();
     }
+#if REX_PLATFORM_WIN32
+    static N8PresentTrace n8_present_trace;
+    n8_present_trace.Record(actual_submission, present_result == VK_SUBOPTIMAL_KHR);
+#endif
   }
   switch (wsi::PresentationResult(acquire_result, present_result)) {
     case VK_SUCCESS:
