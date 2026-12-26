@@ -56,10 +56,12 @@
 #include <rex/ui/vulkan/util.h>
 
 #include "../fable2/fable2_draw_hacks.h"
+#include "completed_queries.h"
 #include "n1_index_binding.h"
 #include "n3_vertex_batch.h"
 #include "n5_float_constants.h"
 #include "n6_descriptor_batch.h"
+#include "vertex_buffer_residency.h"
 #include "../../n1_vblank.h"
 
 // Legacy backend compatibility aliases for shared readback controls.
@@ -935,13 +937,7 @@ void VulkanCommandProcessor::InvalidateVertexBufferResidencyRange(uint32_t first
   last_vfetch = std::min(last_vfetch, uint32_t(vertex_buffer_states_.size() - 1));
   // A word of bits at a time instead of bit by bit.
   for (uint32_t word = first_vfetch >> 6; word <= last_vfetch >> 6; ++word) {
-    uint64_t bits = UINT64_MAX;
-    if (word == first_vfetch >> 6) {
-      bits &= UINT64_MAX << (first_vfetch & 63);
-    }
-    if (word == last_vfetch >> 6 && (last_vfetch & 63) != 63) {
-      bits &= (uint64_t(1) << ((last_vfetch & 63) + 1)) - 1;
-    }
+    const uint64_t bits = VertexFetchRangeWordMask(word, first_vfetch, last_vfetch);
     vertex_buffers_in_sync_[word] &= ~bits;
   }
 }
@@ -1007,7 +1003,7 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
     active_occlusion_query_.host_index = host_index;
     active_occlusion_query_.draws_at_begin = work_stats_.draws;
     if (in_render_pass_) {
-      deferred_command_buffer_->CmdVkBeginQuery(occlusion_query_pool_, host_index, 0);
+      BeginHostOcclusionQuery(host_index);
       active_occlusion_query_.state = OcclusionQueryState::kInRenderPass;
     } else {
       active_occlusion_query_.state = OcclusionQueryState::kWaitingForRenderPass;
@@ -4750,8 +4746,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
     uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
     if (!vfetch_bits_remaining) continue;
-    const uint32_t synced = uint32_t(vertex_buffers_in_sync_[i >> 1] >> ((i & 1) * 32));
-    if (!(vfetch_bits_remaining & ~synced)) continue;
+    if (!VertexFetchSlotsOutOfSync(vertex_buffers_in_sync_, i, vfetch_bits_remaining)) {
+      continue;
+    }
     // Keep the per-bit checks for partial masks, as requests can invalidate buffers.
     uint32_t j;
     while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
@@ -5585,11 +5582,6 @@ bool VulkanCommandProcessor::InitializeOcclusionQueryResources() {
             std::end(occlusion_query_block_last_submission_), uint64_t(0));
   occlusion_query_resources_available_ = false;
   occlusion_query_pool_ = VK_NULL_HANDLE;
-  occlusion_query_readback_buffer_ = VK_NULL_HANDLE;
-  occlusion_query_readback_memory_ = VK_NULL_HANDLE;
-  occlusion_query_readback_memory_type_ = UINT32_MAX;
-  occlusion_query_readback_memory_size_ = 0;
-  occlusion_query_readback_mapping_ = nullptr;
 
   const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -5605,27 +5597,8 @@ bool VulkanCommandProcessor::InitializeOcclusionQueryResources() {
     return false;
   }
 
-  if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
-          vulkan_device, sizeof(uint64_t) * kMaxOcclusionQueries, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-          ui::vulkan::util::MemoryPurpose::kReadback, occlusion_query_readback_buffer_,
-          occlusion_query_readback_memory_, &occlusion_query_readback_memory_type_,
-          &occlusion_query_readback_memory_size_)) {
-    REXGPU_WARN(
-        "VulkanCommandProcessor: Failed to create occlusion query readback buffer, using fake "
-        "sample counts");
-    ShutdownOcclusionQueryResources();
-    return false;
-  }
-
-  if (dfn.vkMapMemory(device, occlusion_query_readback_memory_, 0, VK_WHOLE_SIZE, 0,
-                      reinterpret_cast<void**>(&occlusion_query_readback_mapping_)) != VK_SUCCESS) {
-    REXGPU_WARN(
-        "VulkanCommandProcessor: Failed to map occlusion query readback buffer, using fake sample "
-        "counts");
-    ShutdownOcclusionQueryResources();
-    return false;
-  }
-
+  // Results go directly to host memory via vkGetQueryPoolResults. There
+  // is no vkCmdCopyQueryPoolResults transfer to allocate or map here.
   occlusion_query_resources_available_ = true;
   return true;
 }
@@ -5637,25 +5610,11 @@ void VulkanCommandProcessor::ShutdownOcclusionQueryResources() {
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   VkDevice device = vulkan_device->device();
 
-  if (occlusion_query_readback_mapping_ && occlusion_query_readback_memory_ != VK_NULL_HANDLE) {
-    dfn.vkUnmapMemory(device, occlusion_query_readback_memory_);
-  }
-  occlusion_query_readback_mapping_ = nullptr;
-  if (occlusion_query_readback_buffer_ != VK_NULL_HANDLE) {
-    dfn.vkDestroyBuffer(device, occlusion_query_readback_buffer_, nullptr);
-  }
-  if (occlusion_query_readback_memory_ != VK_NULL_HANDLE) {
-    dfn.vkFreeMemory(device, occlusion_query_readback_memory_, nullptr);
-  }
   if (occlusion_query_pool_ != VK_NULL_HANDLE) {
     dfn.vkDestroyQueryPool(device, occlusion_query_pool_, nullptr);
   }
 
   occlusion_query_pool_ = VK_NULL_HANDLE;
-  occlusion_query_readback_buffer_ = VK_NULL_HANDLE;
-  occlusion_query_readback_memory_ = VK_NULL_HANDLE;
-  occlusion_query_readback_memory_type_ = UINT32_MAX;
-  occlusion_query_readback_memory_size_ = 0;
 }
 
 bool VulkanCommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out,
@@ -5695,6 +5654,15 @@ bool VulkanCommandProcessor::AcquireOcclusionQueryIndex(uint32_t& host_index_out
   return true;
 }
 
+void VulkanCommandProcessor::BeginHostOcclusionQuery(uint32_t index) {
+  // Guest visibility feedback includes a sample count, used for intensity
+  // as well as binary visibility. Request exact results when supported.
+  const VkQueryControlFlags flags = GetVulkanDevice()->properties().occlusionQueryPrecise
+                                        ? VK_QUERY_CONTROL_PRECISE_BIT
+                                        : 0;
+  deferred_command_buffer_->CmdVkBeginQuery(occlusion_query_pool_, index, flags);
+}
+
 void VulkanCommandProcessor::OcclusionQueryRenderPassBegun() {
   if (!active_occlusion_query_.valid ||
       active_occlusion_query_.state != OcclusionQueryState::kWaitingForRenderPass) {
@@ -5707,8 +5675,7 @@ void VulkanCommandProcessor::OcclusionQueryRenderPassBegun() {
     active_occlusion_query_.state = OcclusionQueryState::kUnmeasurable;
     return;
   }
-  deferred_command_buffer_->CmdVkBeginQuery(occlusion_query_pool_,
-                                           active_occlusion_query_.host_index, 0);
+  BeginHostOcclusionQuery(active_occlusion_query_.host_index);
   active_occlusion_query_.state = OcclusionQueryState::kInRenderPass;
 }
 
@@ -5740,27 +5707,25 @@ void VulkanCommandProcessor::DeliverCompletedOcclusionQueries() {
   const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
-  while (!occlusion_queries_pending_.empty() &&
-         occlusion_queries_pending_.front().submission <= submission_completed_) {
-    const PendingOcclusionQuery& query = occlusion_queries_pending_.front();
-    uint64_t samples = 0;
-    VkResult result =
-        dfn.vkGetQueryPoolResults(device, occlusion_query_pool_, query.host_index, 1,
-                                  sizeof(samples), &samples, sizeof(samples),
-                                  VK_QUERY_RESULT_64_BIT);
-    if (result != VK_SUCCESS) {
-      // Not expected after the fence: report visible rather than hide things.
-      samples = uint64_t(std::max(REXCVAR_GET(query_occlusion_fake_sample_count), int32_t(1)));
-      CountFrameEvent(g_frame_events.occlusion_reported_visible);
-    } else {
-      samples = NormalizeOcclusionSamples(samples);
-      if (!samples) {
-        CountFrameEvent(g_frame_events.occlusion_zero);
-      }
-    }
-    WriteGuestOcclusionResult(query.end_address, samples);
-    occlusion_queries_pending_.pop_front();
-  }
+  DrainCompletedQueries(
+      occlusion_queries_pending_, submission_completed_,
+      [&](uint32_t first, uint32_t count, uint64_t* values) {
+        return dfn.vkGetQueryPoolResults(device, occlusion_query_pool_, first, count,
+                                         sizeof(uint64_t) * count, values, sizeof(uint64_t),
+                                         VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+      },
+      [&](uint32_t address, bool available, uint64_t samples) {
+        if (!available) {
+          samples = uint64_t(std::max(REXCVAR_GET(query_occlusion_fake_sample_count), int32_t(1)));
+          CountFrameEvent(g_frame_events.occlusion_reported_visible);
+        } else {
+          samples = NormalizeOcclusionSamples(samples);
+          if (!samples) {
+            CountFrameEvent(g_frame_events.occlusion_zero);
+          }
+        }
+        WriteGuestOcclusionResult(address, samples);
+      });
 }
 
 void VulkanCommandProcessor::OnWaitTick() {

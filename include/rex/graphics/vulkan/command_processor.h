@@ -487,6 +487,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   void DisableHostOcclusionQueries();
   // Guest occlusion queries are measured inside render passes: these keep a
   // query that is active across a render pass change consistent.
+  void BeginHostOcclusionQuery(uint32_t index);
   void OcclusionQueryRenderPassBegun();
   void OcclusionQueryRenderPassEnding();
   // Writes the results of the queries whose submissions have completed.
@@ -925,12 +926,6 @@ class VulkanCommandProcessor : public CommandProcessor {
   static constexpr uint32_t kOcclusionQueryBlocks = 8;
   static constexpr uint32_t kMaxOcclusionQueries = kOcclusionQueryBlockSize * kOcclusionQueryBlocks;
   VkQueryPool occlusion_query_pool_ = VK_NULL_HANDLE;
-  VkBuffer occlusion_query_readback_buffer_ = VK_NULL_HANDLE;
-  VkDeviceMemory occlusion_query_readback_memory_ = VK_NULL_HANDLE;
-  uint32_t occlusion_query_readback_memory_type_ = UINT32_MAX;
-  VkDeviceSize occlusion_query_readback_memory_size_ = 0;
-  uint8_t* occlusion_query_readback_mapping_ = nullptr;
-  uint32_t occlusion_query_cursor_ = 0;
   bool occlusion_query_resources_available_ = false;
   enum class OcclusionQueryState : uint8_t {
     // Begun by the guest outside a render pass: the host query begins with the

@@ -9,14 +9,24 @@ add_executable(unit_tests
     core/filesystem_test.cpp
     core/frame_recorder_test.cpp
     core/vfs_overwrite_test.cpp
+    audio/frame_pipe_test.cpp
+    graphics/index_buffer_binding_test.cpp
+    graphics/n3_vertex_batch_test.cpp
     graphics/hdr_output_test.cpp
+    graphics/shared_memory_upload_ranges_test.cpp
+    graphics/vertex_buffer_residency_test.cpp
+    graphics/texture_channels_test.cpp
+    graphics/completed_queries_test.cpp
+    graphics/pipeline_completion_test.cpp
     graphics/shader_constant_overrides_test.cpp
+    graphics/d3d12_pipeline_storage_test.cpp
     core/hash_test.cpp
     core/stream_test.cpp
     core/chrono_test.cpp
     ppc/import_function_test.cpp
     ppc/stack_test.cpp
     system/guest_path_test.cpp
+    system/scatter_read_profile_test.cpp
     system/achievement_manager_test.cpp
     system/function_dispatcher_test.cpp
     system/xsocket_address_test.cpp
@@ -42,6 +52,11 @@ target_link_libraries(unit_tests PRIVATE
     rexruntime
     Catch2::Catch2WithMain
 )
+
+if(REXGLUE_USE_VULKAN)
+    target_sources(unit_tests PRIVATE graphics/vulkan_surface_test.cpp)
+    target_link_libraries(unit_tests PRIVATE Vulkan::Headers)
+endif()
 
 # ReXApp is shipped as source for recomp projects, rather than compiled into
 # rexui. Keep its SDK-consumer compilation path covered by the test build.

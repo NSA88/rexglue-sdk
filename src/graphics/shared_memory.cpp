@@ -20,6 +20,7 @@
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/graphics/shared_memory.h>
+#include "shared_memory_upload_ranges.h"
 #include <rex/hash.h>
 #include <rex/math.h>
 #include <rex/memory.h>
@@ -624,21 +625,7 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
 
   upload_ranges_.clear();
   auto append_upload_range = [this](uint32_t page_start, uint32_t page_count) {
-    if (!page_count) {
-      return;
-    }
-    if (!upload_ranges_.empty()) {
-      std::pair<uint32_t, uint32_t>& last_upload_range = upload_ranges_.back();
-      // Sorted, disjoint byte ranges may still share a boundary page.
-      // Merge only the upload runs, keeping the exact GPU access ranges below.
-      const uint32_t last_end = last_upload_range.first + last_upload_range.second;
-      if (page_start <= last_end) {
-        last_upload_range.second = std::max(last_end, page_start + page_count) -
-                                   last_upload_range.first;
-        return;
-      }
-    }
-    upload_ranges_.emplace_back(page_start, page_count);
+    AppendUploadPageRange(upload_ranges_, page_start, page_count);
   };
   {
     auto global_lock = global_critical_region_.Acquire();

@@ -273,6 +273,9 @@ class VulkanPipelineCache {
   struct PipelineCreationArguments {
     uint8_t priority = 0;
     bool n8_track = false, n8_prewarm = false;
+    // The processor owns the submission fence queue. Workers only consume
+    // this snapshot for deferred destruction of a temporary pipeline.
+    uint64_t placeholder_submission = 0;
     std::pair<const PipelineDescription, Pipeline>* pipeline = nullptr;
     const PipelineLayoutProvider* pipeline_layout = nullptr;
     // Guest shader translation (VS or TES depending on host vertex type).

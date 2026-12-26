@@ -498,15 +498,13 @@ class TextureCache {
   // externally, the implementation should take only format-related parameters
   // such as the format itself and the signedness into account.
   virtual bool IsScaledResolveSupportedForFormat(TextureKey /*key*/) const { return false; }
-  // For formats with less than 4 components, implementations normally should
-  // replicate the last component into the non-existent ones, similar to what is
-  // done for unused components of operands in shaders by Microsoft's Xbox 360
-  // shader compiler (.xxxx, .xyyy, .xyzz, .xyzw).
+  // Xenos repeats the available channels before applying the guest's
+  // selectors: RRRR, RGRG, RGBR or RGBA. Account for host channel order
+  // when the storage format differs (for instance the guest 6:5:5 format).
   // For DXT3A and DXT5A, RRRR swizzle is specified in:
   // http://fileadmin.cs.lth.se/cs/Personal/Michael_Doggett/talks/unc-xenos-doggett.pdf
   // 4D5307E6 also expects replicated components in k_8 sprites.
   // DXN is read as RG in 4D5307E6, but as RA in 415607E6.
-  // TODO(Triang3l): Find out the correct contents of unused texture components.
   virtual uint32_t GetHostFormatSwizzle(TextureKey key) const = 0;
 
   virtual uint32_t GetMaxHostTextureWidthHeight(xenos::DataDimension dimension) const = 0;

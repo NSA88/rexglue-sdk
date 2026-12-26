@@ -28,6 +28,8 @@
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
+#include "vulkan_surface.h"
+
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
 #include <ffx_api/ffx_api.h>
 #include <ffx_api/ffx_upscale.h>
@@ -967,27 +969,11 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
   }
 
   // Get the swapchain images.
-  paint_context_.swapchain_images.clear();
-  VkResult swapchain_images_get_result;
-  for (;;) {
-    uint32_t swapchain_image_count = uint32_t(paint_context_.swapchain_images.size());
-    bool swapchain_images_were_empty = !swapchain_image_count;
-    swapchain_images_get_result = dfn.vkGetSwapchainImagesKHR(
-        device, paint_context_.swapchain, &swapchain_image_count,
-        swapchain_images_were_empty ? nullptr : paint_context_.swapchain_images.data());
-    // If the original swapchain image count was 0 (first call), SUCCESS is
-    // returned, not INCOMPLETE.
-    if (swapchain_images_get_result == VK_SUCCESS || swapchain_images_get_result == VK_INCOMPLETE) {
-      paint_context_.swapchain_images.resize(swapchain_image_count);
-      if (swapchain_images_get_result == VK_SUCCESS &&
-          (!swapchain_images_were_empty || !swapchain_image_count)) {
-        break;
-      }
-    } else {
-      break;
-    }
-  }
-  if (swapchain_images_get_result != VK_SUCCESS) {
+  const VkResult swapchain_images_get_result = wsi::Enumerate(
+      paint_context_.swapchain_images, [&](uint32_t* count, VkImage* images) {
+        return dfn.vkGetSwapchainImagesKHR(device, paint_context_.swapchain, count, images);
+      });
+  if (swapchain_images_get_result != VK_SUCCESS || paint_context_.swapchain_images.empty()) {
     REXLOG_ERROR("VulkanPresenter: Failed to get swapchain images");
     paint_context_.DestroySwapchainAndVulkanSurface();
     return SurfacePaintConnectResult::kFailure;
@@ -1202,29 +1188,13 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
 
   // Get the surface format.
   std::vector<VkSurfaceFormatKHR> surface_formats;
-  VkResult surface_formats_get_result;
-  for (;;) {
-    uint32_t surface_format_count = uint32_t(surface_formats.size());
-    bool surface_formats_were_empty = !surface_format_count;
-    surface_formats_get_result = ifn.vkGetPhysicalDeviceSurfaceFormatsKHR(
-        physical_device, surface, &surface_format_count,
-        surface_formats_were_empty ? nullptr : surface_formats.data());
-    // If the original presentation mode count was 0 (first call), SUCCESS is
-    // returned, not INCOMPLETE.
-    if (surface_formats_get_result == VK_SUCCESS || surface_formats_get_result == VK_INCOMPLETE) {
-      surface_formats.resize(surface_format_count);
-      if (surface_formats_get_result == VK_SUCCESS &&
-          (!surface_formats_were_empty || !surface_format_count)) {
-        break;
-      }
-    } else {
-      break;
-    }
-  }
+  const VkResult surface_formats_get_result = wsi::Enumerate(
+      surface_formats, [&](uint32_t* count, VkSurfaceFormatKHR* formats) {
+        return ifn.vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, count, formats);
+      });
   if (surface_formats_get_result != VK_SUCCESS) {
-    // Assuming any format in case of an error (or as some fallback in case of
-    // specification violation).
-    surface_formats.clear();
+    REXLOG_ERROR("VulkanPresenter: Failed to query surface formats");
+    return VK_NULL_HANDLE;
   }
 #if REX_PLATFORM_ANDROID
   // Android uses R8G8B8A8.
@@ -1235,87 +1205,19 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   static const VkFormat kFormat8888Primary = VK_FORMAT_B8G8R8A8_UNORM;
   static const VkFormat kFormat8888Secondary = VK_FORMAT_R8G8B8A8_UNORM;
 #endif
-  VkSurfaceFormatKHR image_format;
-  if (surface_formats.empty() ||
-      (surface_formats.size() == 1 || surface_formats[0].format == VK_FORMAT_UNDEFINED)) {
-    // Can choose any format if the implementation specifies only UNDEFINED.
-    image_format.format = kFormat8888Primary;
-    image_format.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-  } else {
-    // Pick the sRGB 8888 format preferred by the OS, fall back to any sRGB
-    // 8888, then to 8888 with an unknown color space, and then to the first
-    // sRGB available, and then to the first.
-    auto format_8888_primary_it = surface_formats.cend();
-    auto format_8888_secondary_it = surface_formats.cend();
-    auto any_non_8888_srgb_it = surface_formats.cend();
-    for (auto it = surface_formats.cbegin(); it != surface_formats.cend(); ++it) {
-      if (it->format != kFormat8888Primary && it->format != kFormat8888Secondary) {
-        if (it->colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
-            any_non_8888_srgb_it == surface_formats.cend()) {
-          any_non_8888_srgb_it = it;
-        }
-        continue;
-      }
-      auto& preferred_8888_it =
-          it->format == kFormat8888Primary ? format_8888_primary_it : format_8888_secondary_it;
-      if (preferred_8888_it == surface_formats.cend()) {
-        // First primary or secondary 8888 encounter.
-        preferred_8888_it = it;
-        continue;
-      }
-      // Is this a better primary or secondary 8888, that is, this is sRGB,
-      // while the previous encounter was not?
-      if (it->colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
-          preferred_8888_it->colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-        preferred_8888_it = it;
-      }
-    }
-    if (format_8888_primary_it != surface_formats.cend() &&
-        format_8888_secondary_it != surface_formats.cend()) {
-      // Both the primary and the secondary 8888 formats are available - prefer
-      // sRGB, if both are sRGB or not, prefer the primary format.
-      if (format_8888_primary_it->colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
-          format_8888_secondary_it->colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-        image_format = *format_8888_primary_it;
-      } else {
-        image_format = *format_8888_secondary_it;
-      }
-    } else if (format_8888_primary_it != surface_formats.cend()) {
-      // Only primary 8888.
-      image_format = *format_8888_primary_it;
-    } else if (format_8888_secondary_it != surface_formats.cend()) {
-      // Only secondary 8888.
-      image_format = *format_8888_secondary_it;
-    } else if (any_non_8888_srgb_it != surface_formats.cend()) {
-      // No 8888, but some sRGB format is available.
-      image_format = *any_non_8888_srgb_it;
-    } else {
-      // Just pick any format.
-      image_format = surface_formats.front();
-    }
+  const auto image_format =
+      wsi::SelectSurfaceFormat(surface_formats, kFormat8888Primary, kFormat8888Secondary);
+  if (!image_format) {
+    REXLOG_ERROR("VulkanPresenter: No usable surface format");
+    return VK_NULL_HANDLE;
   }
 
   // Get presentation modes.
   std::vector<VkPresentModeKHR> present_modes;
-  VkResult present_modes_get_result;
-  for (;;) {
-    uint32_t present_mode_count = uint32_t(present_modes.size());
-    bool present_modes_were_empty = !present_mode_count;
-    present_modes_get_result = ifn.vkGetPhysicalDeviceSurfacePresentModesKHR(
-        physical_device, surface, &present_mode_count,
-        present_modes_were_empty ? nullptr : present_modes.data());
-    // If the original presentation mode count was 0 (first call), SUCCESS is
-    // returned, not INCOMPLETE.
-    if (present_modes_get_result == VK_SUCCESS || present_modes_get_result == VK_INCOMPLETE) {
-      present_modes.resize(present_mode_count);
-      if (present_modes_get_result == VK_SUCCESS &&
-          (!present_modes_were_empty || !present_mode_count)) {
-        break;
-      }
-    } else {
-      break;
-    }
-  }
+  const VkResult present_modes_get_result = wsi::Enumerate(
+      present_modes, [&](uint32_t* count, VkPresentModeKHR* modes) {
+        return ifn.vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, count, modes);
+      });
   if (present_modes_get_result != VK_SUCCESS) {
     // Assuming FIFO only (required everywhere) in case of an error.
     present_modes.clear();
@@ -1333,8 +1235,8 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     swapchain_create_info.minImageCount =
         std::min(swapchain_create_info.minImageCount, surface_capabilities.maxImageCount);
   }
-  swapchain_create_info.imageFormat = image_format.format;
-  swapchain_create_info.imageColorSpace = image_format.colorSpace;
+  swapchain_create_info.imageFormat = image_format->format;
+  swapchain_create_info.imageColorSpace = image_format->colorSpace;
   swapchain_create_info.imageExtent = image_extent;
   swapchain_create_info.imageArrayLayers = 1;
   swapchain_create_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -2325,7 +2227,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       paint_context_.guest_presented_at_ms = paint_ms();
     }
   }
-  switch (present_result) {
+  switch (wsi::PresentationResult(acquire_result, present_result)) {
     case VK_SUCCESS:
       return PaintResult::kPresented;
     case VK_SUBOPTIMAL_KHR:

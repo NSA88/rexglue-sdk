@@ -9,7 +9,9 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <rex/cvar.h>
 #include <rex/filesystem/vfs.h>
+#include <rex/kernel/xboxkrnl/load_profile.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory.h>
@@ -20,6 +22,11 @@
 #include <rex/thread/mutex.h>
 
 #include <span>
+#include <type_traits>
+
+#include "scatter_read_profile.h"
+
+REXCVAR_DECLARE(bool, diag_load_profile);
 
 namespace rex::system {
 
@@ -228,7 +235,29 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
 
 X_STATUS XFile::ReadScatter(uint32_t segments_guest_address, uint32_t length, uint64_t byte_offset,
                             uint32_t* out_bytes_read, uint32_t apc_context) {
+  if (!REXCVAR_GET(diag_load_profile)) {
+    return ReadScatterImpl(segments_guest_address, length, byte_offset, out_bytes_read, apc_context,
+                           nullptr);
+  }
+
+  scatter_profile::Request request;
+  const auto start = rex::kernel::xboxkrnl::load_profile::NowUs();
+  const auto status = ReadScatterImpl(segments_guest_address, length, byte_offset, out_bytes_read,
+                                      apc_context, &request);
+  const auto end = rex::kernel::xboxkrnl::load_profile::NowUs();
+  scatter_profile::Current().Record(request, length, status == X_STATUS_SUCCESS, start, end);
+  return status;
+}
+
+// Compile out both the clock and the per-page observer on the default path.
+template <typename Observer>
+X_STATUS XFile::ReadScatterImpl(uint32_t segments_guest_address, uint32_t length,
+                               uint64_t byte_offset, uint32_t* out_bytes_read, uint32_t apc_context,
+                               Observer observer) {
   std::lock_guard<std::mutex> lock(file_lock_);
+  if constexpr (!std::is_null_pointer_v<Observer>) {
+    observer->locked_us = rex::kernel::xboxkrnl::load_profile::NowUs();
+  }
   X_STATUS result = X_STATUS_SUCCESS;
 
   // segments points to an array of buffer pointers of type
@@ -251,13 +280,14 @@ X_STATUS XFile::ReadScatter(uint32_t segments_guest_address, uint32_t length, ui
     }
 
     uint32_t bytes_read = 0;
-    result = ReadInternal(
-        read_buffer, read_length,
-        byte_offset
-            ? ((byte_offset != -1 && byte_offset != -2) ? byte_offset + read_total : byte_offset)
-            : -1,
-        &bytes_read, apc_context, false);
+    const bool special = byte_offset == uint64_t(-1) || byte_offset == uint64_t(-2);
+    const uint64_t offset =
+        !byte_offset ? uint64_t(-1) : (special ? byte_offset : byte_offset + read_total);
+    result = ReadInternal(read_buffer, read_length, offset, &bytes_read, apc_context, false);
 
+    if constexpr (!std::is_null_pointer_v<Observer>) {
+      observer->Segment(read_buffer, read_length, bytes_read, page_size, result == X_STATUS_SUCCESS);
+    }
     if (result != X_STATUS_SUCCESS) {
       break;
     }

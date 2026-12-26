@@ -24,6 +24,8 @@
 #include <rex/chrono/clock.h>
 #include <rex/system/xthread.h>
 
+#include "../../system/scatter_read_profile.h"
+
 #ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
@@ -484,6 +486,8 @@ void ReporterMain() {
         std::chrono::duration<double, std::milli>(now - last_time).count();
     last_time = now;
 
+    // Discard any tail from a previous diagnostic session while disabled.
+    const auto scatter = rex::system::scatter_profile::Current().Take();
     if (!Diag()) {
       // faster_loading only needs the monitor thread, not the once-a-second report.
       if (ActiveNow()) {
@@ -609,6 +613,17 @@ void ReporterMain() {
       }
     }
     REXKRNL_WARN("{}", line);
+
+    if (scatter.calls || total.read_calls) {
+      REXKRNL_WARN(
+          "[load-scatter] calls={} requested_B={} transferred_B={} segments={} full_pages={} "
+          "adjacent_pairs={} longest_run={} short_reads={} failures={} wait_us={} work_us={} "
+          "max_wait_us={} max_elapsed_us={} ge_1ms={} ge_16ms={}",
+          scatter.calls, scatter.requested, scatter.transferred, scatter.segments,
+          scatter.full_pages, scatter.adjacent_pairs, scatter.longest_run, scatter.short_reads,
+          scatter.failures, scatter.wait_us, scatter.work_us, scatter.max_wait_us,
+          scatter.max_elapsed_us, scatter.over_1ms, scatter.over_16ms);
+    }
 
     if (!REXCVAR_GET(diag_load_profile_sample)) {
       continue;

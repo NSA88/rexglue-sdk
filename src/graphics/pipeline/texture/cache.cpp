@@ -28,6 +28,8 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 
+#include "swizzle.h"
+
 REXCVAR_DEFINE_BOOL(texture_recheck_after_load, true, "GPU",
                     "When the CPU writes to a texture's memory while the texture is being loaded "
                     "from it, load the texture again in the next draw using it. Without this, "
@@ -360,20 +362,7 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_
 }
 
 uint32_t TextureCache::GuestToHostSwizzle(uint32_t guest_swizzle, uint32_t host_format_swizzle) {
-  uint32_t host_swizzle = 0;
-  for (uint32_t i = 0; i < 4; ++i) {
-    uint32_t guest_swizzle_component = (guest_swizzle >> (3 * i)) & 0b111;
-    uint32_t host_swizzle_component;
-    if (guest_swizzle_component >= xenos::XE_GPU_TEXTURE_SWIZZLE_0) {
-      // Get rid of 6 and 7 values (to prevent host GPU errors if the game has
-      // something broken) the simple way - by changing them to 4 (0) and 5 (1).
-      host_swizzle_component = guest_swizzle_component & 0b101;
-    } else {
-      host_swizzle_component = (host_format_swizzle >> (3 * guest_swizzle_component)) & 0b111;
-    }
-    host_swizzle |= host_swizzle_component << (3 * i);
-  }
-  return host_swizzle;
+  return rex::graphics::texture::ComposeSwizzle(guest_swizzle, host_format_swizzle);
 }
 
 bool TextureCache::GetTexturesWatchingRange(

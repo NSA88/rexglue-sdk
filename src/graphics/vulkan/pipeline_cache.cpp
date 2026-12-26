@@ -53,6 +53,7 @@
 #include <rex/ui/vulkan/instance.h>
 #include "../../n1_vblank.h"
 #include "n8_driver_cache.h"
+#include "pipeline_completion.h"
 
 REXCVAR_DEFINE_INT32(
     vulkan_pipeline_creation_threads, -1, "GPU/Vulkan",
@@ -1373,6 +1374,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
       if (EnsurePipelineCreated(creation_arguments_placeholder, placeholder_pixel_shader_)) {
         {
           std::lock_guard<std::mutex> lock(creation_request_lock_);
+          creation_arguments_real.placeholder_submission = command_processor_.GetCurrentSubmission();
           creation_queue_.push(creation_arguments_real);
         }
         creation_request_cond_.notify_one();
@@ -3749,7 +3751,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
     creation_arguments.pipeline->second.is_placeholder.store(false, std::memory_order_release);
     if (was_placeholder && old_pipeline != VK_NULL_HANDLE) {
       std::lock_guard<std::mutex> lock(deferred_destroy_lock_);
-      deferred_destroy_pipelines_.emplace_back(command_processor_.GetCurrentSubmission(),
+      deferred_destroy_pipelines_.emplace_back(creation_arguments.placeholder_submission,
                                                old_pipeline);
     }
   }
@@ -3808,15 +3810,11 @@ void VulkanPipelineCache::CreateQueuedPipeline(
   if (EnsurePipelineCreated(creation_arguments)) {
     return;
   }
-  bool has_placeholder =
-      creation_arguments.pipeline->second.is_placeholder.load(std::memory_order_acquire);
-  VkPipeline pipeline =
-      creation_arguments.pipeline->second.pipeline.load(std::memory_order_acquire);
-  if (has_placeholder && pipeline != VK_NULL_HANDLE) {
-    // Keep the placeholder resident and stop waiting for a real pipeline.
-    creation_arguments.pipeline->second.is_placeholder.store(false, std::memory_order_release);
-  } else {
-    creation_arguments.pipeline->second.pipeline.store(VK_NULL_HANDLE, std::memory_order_release);
+  auto& entry = creation_arguments.pipeline->second;
+  VkPipeline old = FailPipelineCreation(entry.pipeline, entry.is_placeholder);
+  if (old != VK_NULL_HANDLE) {
+    std::lock_guard<std::mutex> lock(deferred_destroy_lock_);
+    deferred_destroy_pipelines_.emplace_back(creation_arguments.placeholder_submission, old);
   }
 }
 
