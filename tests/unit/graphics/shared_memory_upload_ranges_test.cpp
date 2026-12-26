@@ -90,3 +90,46 @@ TEST_CASE("AppendUploadPageRange gives runs with no page twice", "[graphics][sha
     CHECK(runs[i - 1].first + runs[i - 1].second < runs[i].first);
   }
 }
+
+TEST_CASE("A guest rewrite between fingerprinting and staging cannot hide a later upload",
+          "[shared_memory]") {
+  using rex::graphics::ValidateStagedPageHashes;
+  // A CPU write invalidates the page before B reaches the staging buffer.
+  // Guest data goes back to A before the next request.
+  constexpr uint64_t a = 0x1234, b = 0x5678;
+  uint64_t cached = a, staged = b;
+  bool valid = false;
+  auto request_a = [&] {
+    if (cached != a) {
+      staged = a;
+      cached = a;
+    }
+  };
+  request_a();
+  REQUIRE(staged == b);  // Reproduce the stale copy without validation.
+  ValidateStagedPageHashes(0, 1, [&](uint32_t, uint32_t) { return valid; },
+                           [&](uint32_t) -> uint64_t& { return cached; });
+  REQUIRE(cached == 0);
+  valid = true;
+  request_a();
+  REQUIRE(staged == a);
+  REQUIRE(cached == a);
+}
+
+TEST_CASE("Split uploads discard only invalidated fingerprints", "[shared_memory]") {
+  using rex::graphics::ValidateStagedPageHashes;
+  std::vector<uint64_t> hashes(192);
+  for (uint32_t missing = 0; missing < hashes.size(); ++missing) {
+    std::fill(hashes.begin(), hashes.end(), 7);
+    auto resident = [missing](uint32_t first, uint32_t count) {
+      return missing < first || missing >= first + count;
+    };
+    auto hash_at = [&](uint32_t page) -> uint64_t& { return hashes.at(page); };
+    ValidateStagedPageHashes(0, 0, resident, hash_at);
+    ValidateStagedPageHashes(61, 4, resident, hash_at);
+    ValidateStagedPageHashes(65, 65, resident, hash_at);
+    const bool in_run = missing >= 61 && missing < 130;
+    CHECK(hashes[missing] == (in_run ? 0 : 7));
+    CHECK(std::count(hashes.begin(), hashes.end(), uint64_t{0}) == (in_run ? 1 : 0));
+  }
+}
