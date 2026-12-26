@@ -20,6 +20,7 @@ add_executable(unit_tests
     graphics/completed_queries_test.cpp
     graphics/pipeline_completion_test.cpp
     graphics/shader_constant_overrides_test.cpp
+    graphics/vertex_fetch_validity_test.cpp
     graphics/d3d12_pipeline_storage_test.cpp
     core/hash_test.cpp
     core/stream_test.cpp
