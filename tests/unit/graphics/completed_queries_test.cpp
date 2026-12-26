@@ -87,3 +87,52 @@ TEST_CASE("Bounded batches handle pool reuse and empty queues", "[completed_quer
     CHECK(std::get<0>(device.output[i]) == i);
   }
 }
+
+TEST_CASE("A guest query completes once across pass and fence boundaries", "[completed_queries]") {
+  using rex::graphics::vulkan::SegmentedOcclusion;
+  for (uint32_t cut = 0; cut <= 3; ++cut) {
+    SegmentedOcclusion q;
+    size_t reports = 0;
+    auto receive = [&](auto value) {
+      if (!value) return;
+      CHECK(value->available);
+      CHECK(value->address == 0x1040);
+      CHECK(value->samples == 5);
+      ++reports;
+    };
+    for (uint32_t i = 0; i < 3; ++i) q.Issue();
+    for (uint32_t i = 0; i < cut; ++i) receive(q.Complete(true, i ? 2 : 1));
+    CHECK(reports == 0);
+    receive(q.Finish(0x1040));
+    for (uint32_t i = cut; i < 3; ++i) receive(q.Complete(true, i ? 2 : 1));
+    CHECK(reports == 1);
+    CHECK_FALSE(q.Finish(0x1040));
+    CHECK_FALSE(q.Complete(true, 99));
+  }
+}
+
+TEST_CASE("Hidden, failed and abandoned segments remain distinct", "[completed_queries]") {
+  using rex::graphics::vulkan::SegmentedOcclusion;
+  SegmentedOcclusion hidden, failed, abandoned, large;
+  for (auto* q : {&hidden, &failed, &abandoned, &large}) {
+    q->Issue();
+    CHECK_FALSE(q->Complete(true, 0));
+    q->Issue();
+  }
+  CHECK_FALSE(hidden.Finish(0));
+  auto zero = hidden.Complete(true, 0);
+  REQUIRE(zero);
+  CHECK(zero->available);
+  CHECK(zero->samples == 0);
+  CHECK_FALSE(failed.Complete(false, 32));
+  auto unavailable = failed.Finish(4);
+  REQUIRE(unavailable);
+  CHECK_FALSE(unavailable->available);
+  CHECK_FALSE(abandoned.Complete(true, 2));
+  large.Issue();
+  CHECK_FALSE(large.Complete(true, UINT64_MAX - 5));
+  CHECK_FALSE(large.Complete(true, 42));
+  auto saturated = large.Finish(8);
+  REQUIRE(saturated);
+  CHECK(saturated->samples == UINT64_MAX);
+}
