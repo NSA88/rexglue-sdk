@@ -57,6 +57,7 @@
 
 #include "../fable2/fable2_draw_hacks.h"
 #include "completed_queries.h"
+#include "light_probe.h"
 #include "n1_index_binding.h"
 #include "n3_vertex_batch.h"
 #include "n5_float_constants.h"
@@ -141,6 +142,9 @@ namespace {
 // Only the command processor thread records index commands. The submit worker
 // replays them unchanged, including across incremental PublishSubmitJob calls.
 thread_local n1::IndexBinding<VkBuffer> n1_index_binding;
+thread_local LightProbe light_probe;
+thread_local std::array<uint32_t, 4> uploaded_light_color{};
+thread_local bool uploaded_light_valid = false;
 thread_local n3::VertexStats n3_vertices;
 thread_local n3::PassWindow<64> n3_pass_window;
 thread_local uint64_t n3_delayed_pass_ns = 0;
@@ -2279,6 +2283,8 @@ bool VulkanCommandProcessor::SetupContext() {
   }
 
   occlusion_query_resources_available_ = InitializeOcclusionQueryResources();
+  uploaded_light_valid = false;
+  light_probe.Open(vulkan_device);
 
   // Just not to expose uninitialized memory.
   std::memset(&system_constants_, 0, sizeof(system_constants_));
@@ -2307,6 +2313,7 @@ void VulkanCommandProcessor::ShutdownContext() {
   n1_index_binding.Reset(false);
   if (n6_batch.owner == this) n6_batch = {};
   InvalidateAllVertexBufferResidency();
+  light_probe.Close(GetVulkanDevice(), submission_completed_);
   ShutdownOcclusionQueryResources();
 
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
@@ -2797,6 +2804,7 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
 void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
   REX_FRAME_ZONE(kSwap);
+  light_probe.Swap(frame_current_);
   SCOPE_profile_cpu_f("gpu");
   SetGpuTimeCategory(kGpuTimeOther);
   vertex_buffers_in_sync_[0] = 0;
@@ -4324,6 +4332,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   VulkanShader::VulkanTranslation* pixel_shader_translation;
   bool memexport_writes_possible = memexport_used_vertex || memexport_used_pixel;
 
+  const uint64_t probe_ps =
+      light_probe.enabled() && pixel_shader ? pixel_shader->ucode_data_hash() : 0;
+  const bool probe_halo = probe_ps == LightProbe::kHalo;
+
   // A frame rendered in two tiles: the first tile's draws cover the second
   // tile's rows as well, and the second tile's draws are dropped. The decision
   // only depends on registers and the tile merge state. Returns false for a
@@ -4337,6 +4349,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     switch (render_target_cache_->GetTileMergeDrawAction(frame_current_, bin_select_, bin_mask_,
                                                          tile_merge_scissor_bottom_)) {
       case VulkanRenderTargetCache::TileMergeAction::kSkipDraw:
+        if (probe_halo) light_probe.SkipTile();
         CountFrameEvent(g_frame_events.tile_draws_merged);
         if (g_frame_dump.active) {
           ++g_frame_dump.frame_tile_draws_merged;
@@ -4559,6 +4572,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
     if (!pipeline_ready) {
       frame_used_async_placeholder_pipeline_ = true;
+      if (probe_halo) light_probe.Dropped();
       CountFrameEvent(g_frame_events.draw_failures);
       if (g_frame_dump.active) {
         ++g_frame_dump.frame_draw_failures;
@@ -4909,10 +4923,37 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // and a host transfer may also enter the render pass without a guest draw.
   if (active_occlusion_query_.valid) BeginGuestDrawQuery();
 
+  auto begin_light = [&]() {
+    if (!probe_halo) {
+      if (probe_ps && LightProbe::Particle(probe_ps)) {
+        light_probe.ParticleDraw(primitive_processing_result.host_draw_vertex_count);
+      }
+      return false;
+    }
+    LightProbe::Draw light{};
+    light.frame = frame_current_;
+    light.shader = probe_ps;
+    light.vertices = primitive_processing_result.host_draw_vertex_count;
+    light.texture = regs.GetTextureFetch(13).base_address;
+    light.bound = texture_cache_->IsActiveTextureBindingValid(13);
+    light.depth = regs[XE_GPU_REG_RB_DEPTHCONTROL];
+    light.blend = regs[XE_GPU_REG_RB_BLENDCONTROL0];
+    light.color = regs[XE_GPU_REG_RB_COLORCONTROL];
+    light.pass = render_target_cache_->last_update_render_pass_key().key;
+    std::memcpy(light.rgba, &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + 31 * 4], 16);
+    light.constant_matches = uploaded_light_valid
+                                 ? uint32_t(!std::memcmp(light.rgba, uploaded_light_color.data(), 16))
+                                 : 2;
+    return light_probe.Begin(deferred_command_buffer_, light,
+                             !in_render_pass_ || active_occlusion_query_.valid);
+  };
+  bool measuring_light = false;
+
   // Draw.
   if (primitive_processing_result.index_buffer_type ==
           PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
       shader_32bit_index_dma) {
+    measuring_light = begin_light();
     deferred_command_buffer_->CmdVkDraw(primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
   } else {
     std::pair<VkBuffer, VkDeviceSize> index_buffer;
@@ -4952,9 +4993,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       deferred_command_buffer_->CmdVkBindIndexBuffer(
           index_buffer.first, command.offset, index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
     }
+    measuring_light = begin_light();
     deferred_command_buffer_->CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count, 1,
                                               command.first_index, 0, 0);
   }
+
+  if (measuring_light) light_probe.End(deferred_command_buffer_);
 
   // Invalidate textures in memexported memory and watch for changes.
   if (!memexport_ranges_.empty()) {
@@ -5887,6 +5931,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
                                       submissions_in_flight_fences_awaited_end);
   submission_completed_ += fences_awaited;
   DeliverCompletedOcclusionQueries();
+  light_probe.Drain(GetVulkanDevice(), submission_completed_);
 
   // Add up the GPU time of the completed submissions, per category.
   while (!gpu_timestamp_pending_.empty() &&
@@ -6089,6 +6134,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     current_guest_graphics_pipeline_layout_ = nullptr;
     current_graphics_descriptor_sets_bound_up_to_date_ = 0;
 
+    light_probe.Submission(deferred_command_buffer_, GetCurrentSubmission());
     primitive_processor_->BeginSubmission();
 
     texture_cache_->BeginSubmission(GetCurrentSubmission());
@@ -7927,6 +7973,14 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
             float(texture_cache_->draw_resolution_scale_y()));
       }
       float_pixel_override_hash_ = pixel_constant_override_hash;
+      if (light_probe.enabled()) {
+        const uint32_t mask = uint32_t(current_float_constant_map_pixel_[0]);
+        uploaded_light_valid = (mask & 0x80000000u) != 0;
+        if (uploaded_light_valid) {
+          const size_t offset = std::popcount(mask & 0x7fffffffu) * 16;
+          std::memcpy(uploaded_light_color.data(), mapping + offset, 16);
+        }
+      }
       current_constant_buffers_up_to_date_ |= UINT32_C(1)
                                               << SpirvShaderTranslator::kConstantBufferFloatPixel;
       ++work_stats_.constant_uploads[2];
