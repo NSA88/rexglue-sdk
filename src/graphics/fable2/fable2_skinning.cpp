@@ -109,6 +109,27 @@ uint32_t PackSignedInteger(float value, uint32_t width, uint32_t offset) {
 float XenosMul(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }
 
 #if defined(__AVX2__) && defined(__F16C__)
+// Pack the three normal components and the repeated X field together.
+// Match PackSignedInteger's clamp and signed half-unit bias before truncating.
+// Converting directly with round-to-nearest changes some half-unit boundaries.
+inline uint32_t PackNormal(float x, float y, float z) {
+  const __m128 xyzx = _mm_setr_ps(x, y, z, x);
+  // Classify by bits like std::isnan, without an invalid exception on signaling NaNs.
+  const __m128i mag = _mm_and_si128(_mm_castps_si128(xyzx), _mm_set1_epi32(0x7fffffff));
+  const __m128i nan = _mm_cmpgt_epi32(mag, _mm_set1_epi32(0x7f800000));
+  const __m128 clean = _mm_andnot_ps(_mm_castsi128_ps(nan), xyzx);
+  const __m128 lo = _mm_setr_ps(-512.0f, -512.0f, -512.0f, -2.0f);
+  const __m128 hi = _mm_setr_ps(511.0f, 511.0f, 511.0f, 1.0f);
+  const __m128 clamped = _mm_min_ps(_mm_max_ps(clean, lo), hi);
+  const __m128 sign = _mm_and_ps(clamped, _mm_set1_ps(-0.0f));
+  const __m128 bias = _mm_or_ps(_mm_set1_ps(0.5f), sign);
+  const __m128i rounded = _mm_cvttps_epi32(_mm_add_ps(clamped, bias));
+  const __m128i masked = _mm_and_si128(rounded, _mm_setr_epi32(1023, 1023, 1023, 3));
+  const __m128i parts = _mm_sllv_epi32(masked, _mm_setr_epi32(0, 10, 20, 30));
+  const __m128i pairs = _mm_or_si128(parts, _mm_srli_si128(parts, 8));
+  return uint32_t(_mm_cvtsi128_si32(_mm_or_si128(pairs, _mm_srli_si128(pairs, 4))));
+}
+
 // Report success only when the entire draw can be computed without a
 // non-finite value. A partial buffer is never published to guest memory.
 [[clang::noinline]] bool TrySkinHaswell(const uint8_t* vertices, const uint8_t* bones,
@@ -178,9 +199,7 @@ float XenosMul(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * 
     }
     // Decoding and re-encoding the two 16-bit floats keeps their bytes.
     std::memcpy(element + 12, vertex + 20, 4);
-    WriteBigEndian(element + 16, PackSignedInteger(out_x, 10, 0) | PackSignedInteger(out_y, 10, 10) |
-                                     PackSignedInteger(out_z, 10, 20) |
-                                     PackSignedInteger(out_x, 2, 30));
+    WriteBigEndian(element + 16, PackNormal(out_x, out_y, out_z));
   }
 
   return true;
