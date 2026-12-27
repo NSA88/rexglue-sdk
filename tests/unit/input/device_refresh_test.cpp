@@ -58,3 +58,14 @@ TEST_CASE("Device changes fall through without partially assigning slots") {
   std::vector<DeviceInfo> invalid{Device(0, 0)};
   CHECK_FALSE(ReuseDeviceOrder(invalid, invalid));
 }
+
+TEST_CASE("A source changing type must acquire a new slot under the reuse policy") {
+  using rex::input::detail::CanCarryOrdinal;
+  const auto pad = Device(9, 2);
+  const auto keyboard = Device(9, UINT32_MAX, true);
+  CHECK_FALSE(CanCarryOrdinal(pad, keyboard, true));
+  CHECK_FALSE(CanCarryOrdinal(keyboard, pad, true));
+  CHECK(CanCarryOrdinal(pad, keyboard, false));
+  CHECK(CanCarryOrdinal(pad, Device(9, 0), true));
+  CHECK_FALSE(CanCarryOrdinal(pad, Device(10, 2), true));
+}

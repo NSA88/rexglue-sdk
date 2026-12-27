@@ -104,7 +104,8 @@ void InputSystem::RefreshDevices() {
 
   // Keep the new metadata and driver pointers even when IDs do not change.
   // Local vectors remain safe if driver enumeration re-enters this method.
-  if (REXCVAR_GET(input_reuse_device_order) && detail::ReuseDeviceOrder(devices_, seen)) {
+  const bool reuse_order = REXCVAR_GET(input_reuse_device_order);
+  if (reuse_order && detail::ReuseDeviceOrder(devices_, seen)) {
     devices_.swap(seen);
     device_owners_.swap(owners);
     return;
@@ -115,8 +116,9 @@ void InputSystem::RefreshDevices() {
   bool changed = seen.size() != devices_.size();
   std::vector<bool> fresh(seen.size(), false);
   for (size_t i = 0; i < seen.size(); i++) {
-    auto existing = std::find_if(devices_.begin(), devices_.end(),
-                                 [&](const DeviceInfo& d) { return d.id == seen[i].id; });
+    auto existing = std::find_if(devices_.begin(), devices_.end(), [&](const DeviceInfo& d) {
+      return detail::CanCarryOrdinal(d, seen[i], reuse_order);
+    });
     if (existing != devices_.end()) {
       seen[i].ordinal = existing->ordinal;
       continue;
