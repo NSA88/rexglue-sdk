@@ -59,6 +59,11 @@ class MMIOHandler {
                                               void* access_violation_callback_context);
   static MMIOHandler* global_handler();
 
+  // Install at memory initialization, before guest threads start. Called
+  // under the same lock as the fault callback, only on guest virtual writes.
+  using WriteWatchProbe = bool (*)(void*, uint32_t);
+  void SetWriteWatchProbe(WriteWatchProbe probe) { write_watch_probe_ = probe; }
+
   bool RegisterRange(uint32_t virtual_address, uint32_t mask, uint32_t size, void* context,
                      MMIOReadCallback read_callback, MMIOWriteCallback write_callback);
   MMIORange* LookupRange(uint32_t virtual_address);
@@ -141,6 +146,8 @@ class MMIOHandler {
     bool is_constant;
     int32_t constant;
   };
+
+  WriteWatchProbe write_watch_probe_ = nullptr;
 
   static bool TryDecodeLoadStore(const uint8_t* p, DecodedLoadStore& decoded_out);
 };

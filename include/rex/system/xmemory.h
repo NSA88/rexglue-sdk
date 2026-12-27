@@ -322,6 +322,13 @@ class PhysicalHeap : public BaseHeap {
 
   uint32_t GetPhysicalAddress(uint32_t address) const;
 
+  // Only for the fault dispatch path with the memory critical region held.
+  bool IsWriteWatched(uint32_t address) const {
+    const uint32_t offset = address - heap_base_;
+    return offset < heap_size_ &&
+           IsHostPageWriteWatched((offset + host_address_offset()) / system_page_size_);
+  }
+
   // Drops the GPU's cached copies of a guest physical range so they are
   // re-uploaded from guest memory on the next reference (see Memory).
   void InvalidateGpuCopies(uint32_t address, uint32_t size);

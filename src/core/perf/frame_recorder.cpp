@@ -8,6 +8,7 @@
  *              See LICENSE file in the project root for full license text.
  */
 #include <rex/perf/frame_recorder.h>
+#include "../../scene_trace.h"
 
 #if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
 #include <windows.h>
@@ -375,6 +376,8 @@ void rex_frame_recorder_end_frame() {
   }
 #if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
   LocalTrace().Append(row, now);
+  rex::scene_trace::Snapshot(static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count()));
 #endif
   ++g.written;
 }

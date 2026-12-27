@@ -25,6 +25,7 @@
 #include <type_traits>
 
 #include "file_position.h"
+#include "../scene_trace.h"
 #include "scatter_read_profile.h"
 
 REXCVAR_DECLARE(bool, diag_load_profile);
@@ -130,6 +131,10 @@ X_STATUS XFile::QueryDirectory(X_FILE_DIRECTORY_INFORMATION* out_info, size_t le
 
 X_STATUS XFile::Read(uint32_t buffer_guest_address, uint32_t buffer_length, uint64_t byte_offset,
                      uint32_t* out_bytes_read, uint32_t apc_context, bool notify_completion) {
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  scene_trace::Scope timer{scene_trace::reads};
+  scene_trace::reads.bytes.fetch_add(buffer_length, std::memory_order_relaxed);
+#endif
   std::lock_guard<std::mutex> lock(file_lock_);
   return ReadInternal(buffer_guest_address, buffer_length, byte_offset, out_bytes_read, apc_context,
                       notify_completion);
@@ -159,9 +164,14 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
       // that is located in the same host pages as the buffer's start and end,
       // on the GPU - and that must not trigger a race condition).
       uint32_t buffer_guest_high_address = buffer_guest_address + buffer_length - 1;
-      rex::memory::BaseHeap* buffer_start_heap = memory()->LookupHeap(buffer_guest_address);
+      auto* guest_memory = memory();
+      auto* buffer_start_heap = guest_memory->LookupHeap(buffer_guest_address);
       const rex::memory::BaseHeap* buffer_end_heap =
-          memory()->LookupHeap(buffer_guest_high_address);
+          // Guest heaps are aligned to at least 4 KiB. Scatter segments
+          // contained in one page need only one heap lookup.
+          (buffer_guest_address >> 12) == (buffer_guest_high_address >> 12)
+              ? buffer_start_heap
+              : guest_memory->LookupHeap(buffer_guest_high_address);
       if (!buffer_start_heap || !buffer_end_heap ||
           (buffer_start_heap->heap_type() == memory::HeapType::kGuestPhysical) !=
               (buffer_end_heap->heap_type() == memory::HeapType::kGuestPhysical) ||
@@ -180,9 +190,10 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
         } else {
           auto* host_buffer =
               buffer_physical_heap
-                  ? memory()->TranslatePhysical(
+                  ? guest_memory->TranslatePhysical(
                         buffer_physical_heap->GetPhysicalAddress(buffer_guest_address))
-                  : memory()->TranslateVirtual(buffer_guest_address);
+                  : guest_memory->virtual_membase() + buffer_guest_address +
+                        buffer_start_heap->host_address_offset();
           result = file_->ReadSync(std::span<uint8_t>(host_buffer, buffer_length),
                                    size_t(byte_offset), &bytes_read);
           if (XSUCCEEDED(result)) {
@@ -224,6 +235,10 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
 
 X_STATUS XFile::ReadScatter(uint32_t segments_guest_address, uint32_t length, uint64_t byte_offset,
                             uint32_t* out_bytes_read, uint32_t apc_context) {
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  scene_trace::Scope timer{scene_trace::scatters};
+  scene_trace::scatters.bytes.fetch_add(length, std::memory_order_relaxed);
+#endif
   if (!REXCVAR_GET(diag_load_profile)) {
     return ReadScatterImpl(segments_guest_address, length, byte_offset, out_bytes_read, apc_context,
                            nullptr);

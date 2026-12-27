@@ -19,6 +19,7 @@
 #include <rex/memory.h>
 #include <rex/platform.h>
 #include <rex/system/mmio_handler.h>
+#include "../scene_trace.h"
 #include <rex/types.h>
 
 #if REX_PLATFORM_LINUX
@@ -448,6 +449,20 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
     // clears the watch we just hit).
     // Do this under the lock so we don't introduce another race condition.
     auto lock = global_critical_region_.Acquire();
+#if REX_PLATFORM_WIN32
+    // A live watch means the write must be reported, even if another thread
+    // has cleared and re-armed it since the fault. Untracked writes still
+    // require the VirtualQuery race check, as do reads and physical aliases.
+    if (is_write && ex->fault_address() < uint64_t(physical_membase_) &&
+        access_violation_callback_ && write_watch_probe_ &&
+        write_watch_probe_(access_violation_callback_context_, fault_guest_virtual_address)) {
+#if defined(REX_LOCAL_FRAME_TRACE)
+      scene_trace::Scope watch_timer{scene_trace::watches};
+#endif
+      return access_violation_callback_(std::move(lock), access_violation_callback_context_,
+                                        fault_host_address, true);
+    }
+#endif
     bool access_now_allowed;
 #if REX_PLATFORM_LINUX
     int probe_result = ProbeHostPageAccess(fault_host_address, is_write);

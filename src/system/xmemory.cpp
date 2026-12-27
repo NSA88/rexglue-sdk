@@ -30,6 +30,8 @@
 #include <rex/system/xmemory.h>
 #include <rex/thread.h>
 
+#include "watch_runs.h"
+
 // TODO(benvanik): move xbox.h out
 #include <rex/system/xtypes.h>
 
@@ -231,6 +233,13 @@ bool Memory::Initialize() {
     assert_always();
     return false;
   }
+#if REX_PLATFORM_WIN32
+  mmio_handler_->SetWriteWatchProbe([](void* context, uint32_t address) {
+    const auto* heap = static_cast<Memory*>(context)->LookupHeap(address);
+    return heap && heap->heap_type() == memory::HeapType::kGuestPhysical &&
+           static_cast<const PhysicalHeap*>(heap)->IsWriteWatched(address);
+  });
+#endif
   REXSYS_DEBUG("Installed MMIO handler for physical address translation");
 
   // ?
@@ -2155,6 +2164,13 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
     }
   };
   auto global_lock = global_critical_region_.Acquire();
+  // Protect-ahead often overlaps an upload already watched through this alias.
+  if (!enable_data_providers &&
+      watch_detail::AllWatched(system_page_first, system_page_last, [&](uint32_t block) {
+        return system_page_flags_[block].notify_on_invalidation;
+      })) {
+    return;
+  }
   for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
     // Check if need to enable callbacks for the page and raise its protection.
     //
@@ -2334,40 +2350,21 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
   // Unprotect ranges that need unprotection.
   if (unprotect) {
     uint8_t* protect_base = membase_ + heap_base_;
-    // As in EnableAccessCallbacks, runs may include short stretches of pages
-    // that are already writable (guest read-write and not watched).
-    constexpr uint32_t kMaxMergedGap = 16;
-    uint32_t unprotect_run_first = UINT32_MAX;
-    uint32_t unprotect_run_last = 0;
-    auto flush_unprotect_run = [&]() {
-      if (unprotect_run_first != UINT32_MAX) {
-        rex::memory::Protect(protect_base + unprotect_run_first * system_page_size_,
-                             (unprotect_run_last + 1 - unprotect_run_first) * system_page_size_,
-                             rex::memory::PageAccess::kReadWrite);
-        unprotect_run_first = UINT32_MAX;
-      }
-    };
-    for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
-      // Check if need to allow writing to this page.
-      const bool watched =
-          (system_page_flags_[i >> 6].notify_on_invalidation & (uint64_t(1) << (i & 63))) != 0;
-      uint32_t guest_page_number =
-          rex::sat_sub(i * system_page_size_, host_address_offset()) >> page_size_shift_;
-      const bool guest_writable =
-          guest_page_number < page_table_.size() &&
-          ToPageAccess(page_table_[guest_page_number].current_protect) ==
-              rex::memory::PageAccess::kReadWrite;
-      if (watched && guest_writable) {
-        if (unprotect_run_first == UINT32_MAX) {
-          unprotect_run_first = i;
-        }
-        unprotect_run_last = i;
-      } else if (!guest_writable || (unprotect_run_first != UINT32_MAX &&
-                                     i - unprotect_run_last > kMaxMergedGap)) {
-        flush_unprotect_run();
-      }
-    }
-    flush_unprotect_run();
+    watch_detail::UnprotectRuns(
+        system_page_first, system_page_last,
+        [&](uint32_t block) { return system_page_flags_[block].notify_on_invalidation; },
+        [&](uint32_t page) {
+          const auto guest = rex::sat_sub(page * system_page_size_, host_address_offset()) >>
+                             page_size_shift_;
+          return guest < page_table_.size() &&
+                 ToPageAccess(page_table_[guest].current_protect) ==
+                     rex::memory::PageAccess::kReadWrite;
+        },
+        [&](uint32_t first, uint32_t last) {
+          rex::memory::Protect(protect_base + first * system_page_size_,
+                               (last - first + 1) * system_page_size_,
+                               rex::memory::PageAccess::kReadWrite);
+        });
   }
 
   // Mark pages as not write-watched.

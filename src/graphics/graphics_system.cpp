@@ -13,6 +13,7 @@
 #include "fable2_pacing.h"
 #include "../n1_vblank.h"
 #include "../frame_sync_trace.h"
+#include "../scene_trace.h"
 
 #include <algorithm>
 #include <cctype>
@@ -349,6 +350,9 @@ void GraphicsSystem::WriteRegister(uint32_t addr, uint32_t value) {
   switch (r) {
     case 0x01C5:  // CP_RB_WPTR
       command_processor_->UpdateWritePointer(value);
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+      scene_trace::Published(value);
+#endif
       break;
     case 0x1844:  // AVIVO_D1GRPH_PRIMARY_SURFACE_ADDRESS
       break;

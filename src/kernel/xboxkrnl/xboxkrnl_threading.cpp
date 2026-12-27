@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "system/wait_storage.h"
+#include "../../scene_trace.h"
 #include <rex/chrono/clock.h>
 #include <rex/dbg.h>
 #include <rex/kernel/xboxkrnl/load_profile.h>
@@ -341,17 +342,22 @@ u32 KeSetDisableBoostThread_entry(ppc_ptr_t<X_KTHREAD> thread_ptr, u32 disabled)
 }
 
 u32 KeGetCurrentProcessType_entry() {
-  auto current_thread = XThread::GetCurrentThread();
-  auto context = current_thread->thread_state()->context();
-  auto pcr =
-      REX_KERNEL_MEMORY()->TranslateVirtual<X_KPCR*>(static_cast<uint32_t>(context->r13.u64));
-
+  // Resource retirement can call this for each candidate. Use the bound
+  // thread for both lookups, but never cache process type or DPC state.
+  auto* current_thread = XThread::GetCurrentThread();
+  auto* memory = current_thread->memory();
+  const auto& context = *current_thread->thread_state()->context();
+  const auto* pcr = memory->TranslateVirtual<X_KPCR*>(context.r13.u32);
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  // Amortize diagnostics in long resource scans. A thread may retain up
+  // to 255 calls across a frame boundary.
+  static thread_local uint8_t batch = 0;
+  if (++batch == 0) scene_trace::process_lookups.fetch_add(256, std::memory_order_relaxed);
+#endif
   if (pcr->prcb_data.dpc_active) {
     return pcr->processtype_value_in_dpc;
   }
-
-  auto thread = REX_KERNEL_MEMORY()->TranslateVirtual<X_KTHREAD*>(pcr->prcb_data.current_thread);
-  return thread->process_type;
+  return memory->TranslateVirtual<X_KTHREAD*>(pcr->prcb_data.current_thread)->process_type;
 }
 
 void KeSetCurrentProcessType_entry(u32 type) {
@@ -976,14 +982,16 @@ u32 KeWaitForMultipleObjects_entry(u32 count, mapped_u32 objects_ptr, u32 wait_t
   if (!objects_ptr || !count || count > rex::system::wait_detail::kMaxWaitObjects || wait_type > 1) {
     return X_STATUS_INVALID_PARAMETER;
   }
+  auto* state = REX_KERNEL_STATE();
+  auto* memory = state->memory();
   ProfileWaitScope profile_wait(
-      load_profile::kWaitKeMultiple, count ? uint32_t(objects_ptr[0]) : 0u,
-      count ? REX_KERNEL_MEMORY()->TranslateVirtual(uint32_t(objects_ptr[0])) : nullptr, count);
+      load_profile::kWaitKeMultiple, uint32_t(objects_ptr[0]),
+      load_profile::Enabled() ? memory->TranslateVirtual(uint32_t(objects_ptr[0])) : nullptr, count);
 
   rex::system::wait_detail::WaitObjects<XObject, object_ref<XObject>> objects(count);
   if (!objects.Resolve([&](uint32_t n) {
-        auto* ptr = REX_KERNEL_MEMORY()->TranslateVirtual(objects_ptr[n]);
-        return XObject::GetNativeObject<XObject>(REX_KERNEL_STATE(), ptr);
+        auto* ptr = memory->TranslateVirtual(objects_ptr[n]);
+        return XObject::GetNativeObject<XObject>(state, ptr);
       })) {
     return X_STATUS_INVALID_PARAMETER;
   }
