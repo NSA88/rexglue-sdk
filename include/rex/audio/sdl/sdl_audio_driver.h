@@ -42,6 +42,7 @@ class SDLAudioDriver : public AudioDriver {
   bool sdl_initialized_ = false;
   std::unique_ptr<ClockedAudioSink> silent_sink_;
   uint8_t sdl_device_channels_ = 0;
+  int stereo_boost_percent_ = 100;
 
   static const uint32_t frame_frequency_ = 48000;
   static const uint32_t frame_channels_ = 6;
