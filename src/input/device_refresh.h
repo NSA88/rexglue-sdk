@@ -35,6 +35,16 @@ inline RefreshResult AssignDeviceOrdinals(const std::vector<DeviceInfo>& current
                                           std::vector<uint8_t>& fresh,
                                           std::vector<size_t>& order) {
   RefreshResult result;
+  // Drivers may refresh names and GUIDs without changing membership.
+  // Stable device IDs in guest order need neither scratch writes nor searches.
+  auto same_device = [](const DeviceInfo& a, const DeviceInfo& b) {
+    return a.id == b.id && a.synthetic == b.synthetic;
+  };
+  if (std::equal(current.begin(), current.end(), seen.begin(), seen.end(), same_device)) {
+    for (size_t i = 0; i < seen.size(); ++i) seen[i].ordinal = current[i].ordinal;
+    return result;
+  }
+
   fresh.assign(seen.size(), 0);
   result.membership_changed = seen.size() != current.size();
 
@@ -42,7 +52,7 @@ inline RefreshResult AssignDeviceOrdinals(const std::vector<DeviceInfo>& current
   // when another pad is unplugged.
   for (size_t i = 0; i < seen.size(); ++i) {
     auto existing = std::find_if(current.begin(), current.end(),
-                                 [&](const DeviceInfo& d) { return d.id == seen[i].id; });
+                                 [&](const DeviceInfo& d) { return same_device(d, seen[i]); });
     if (existing != current.end()) {
       seen[i].ordinal = existing->ordinal;
       continue;
@@ -88,23 +98,6 @@ inline RefreshResult AssignDeviceOrdinals(const std::vector<DeviceInfo>& current
       result.removed = true;
       result.membership_changed = true;
     }
-  }
-
-  // An unchanged enumeration already matches the sorted list: every ordinal was
-  // carried forward, so the previous order is still the ordered one. Driver
-  // order can still change without membership changing (for example two
-  // synthetic devices with the same ordinal), so compare ids in sequence.
-  bool same_order = !result.membership_changed && seen.size() == current.size();
-  if (same_order) {
-    for (size_t i = 0; i < seen.size(); ++i) {
-      if (seen[i].id != current[i].id) {
-        same_order = false;
-        break;
-      }
-    }
-  }
-  if (same_order) {
-    return result;
   }
 
   result.needs_rebuild = true;

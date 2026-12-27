@@ -31,6 +31,8 @@ add_executable(unit_tests
     ppc/stack_test.cpp
     system/guest_path_test.cpp
     system/scatter_read_profile_test.cpp
+    system/runtime_wait_io_test.cpp
+    input/device_refresh_test.cpp
     system/achievement_manager_test.cpp
     system/function_dispatcher_test.cpp
     system/xsocket_address_test.cpp
