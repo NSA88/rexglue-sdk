@@ -9,6 +9,11 @@
  */
 #include <rex/perf/frame_recorder.h>
 
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+#include <windows.h>
+#include <cstring>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -112,6 +117,61 @@ struct FrameRow {
   uint32_t zone_calls[kZones];
 };
 
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+// The test executable may exit without running destructors. Keep a bounded,
+// file-backed trace for the process lifetime without flushing from the GPU thread.
+// The writer runs inside the existing recorder mutex. Read only after exit.
+struct FrameTrace {
+  static constexpr uint32_t kCapacity = 65536;
+  static constexpr uint32_t kStride = 160;
+  static_assert(kZones == 16 && sizeof(FrameRow) == kStride - sizeof(uint64_t));
+  unsigned char* data = nullptr;
+  uint32_t count = 0;
+
+  FrameTrace() {
+    wchar_t path[1024] = {};
+    const DWORD n = GetEnvironmentVariableW(L"REX_FRAME_TRACE_PATH", path, 1024);
+    if (n < 4 || n >= 1024 || (path[0] != L'D' && path[0] != L'd') || path[1] != L':' ||
+        path[2] != L'\\')
+      return;
+    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+      return;
+    HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0,
+                                        16 + kStride * kCapacity, nullptr);
+    CloseHandle(file);
+    if (!mapping)
+      return;
+    data = static_cast<unsigned char*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0));
+    CloseHandle(mapping);
+    if (data)
+      std::memcpy(data, "RXT1", 4);
+  }
+
+  void Append(const FrameRow& row, Clock::time_point now) {
+    if (!data)
+      return;
+    if (count == kCapacity) {
+      data[12] = 1;
+      return;
+    }
+    auto* dest = data + 16 + count * kStride;
+    const auto end = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count());
+    std::memcpy(dest, &end, sizeof(end));
+    std::memcpy(dest + sizeof(end), &row, sizeof(row));
+    ++count;
+    std::memcpy(data + 4, &count, sizeof(count));
+  }
+};
+
+FrameTrace& LocalTrace() {
+  static FrameTrace trace;
+  return trace;
+}
+#endif
+
 struct Recorder {
   std::mutex mutex;
   std::vector<FrameRow> rows;  // ring, sized on first use
@@ -211,6 +271,10 @@ const std::atomic<uint32_t>* rex_frame_recorder_level_ptr() {
 }
 
 void rex_frame_recorder_set_level(uint32_t level) {
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  if (LocalTrace().data)
+    level = std::max(level, 1u);
+#endif
   g_level.store(std::min<uint32_t>(level, 2), std::memory_order_relaxed);
 }
 
@@ -309,6 +373,9 @@ void rex_frame_recorder_end_frame() {
     row.zone_us[z] = SaturateU32(static_cast<double>(zone_ticks[z]) * us_per_tick);
     row.zone_calls[z] = zone_calls[z] > 0xFFFFFFFFull ? 0xFFFFFFFFu : uint32_t(zone_calls[z]);
   }
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  LocalTrace().Append(row, now);
+#endif
   ++g.written;
 }
 
