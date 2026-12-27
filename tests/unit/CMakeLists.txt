@@ -58,7 +58,8 @@ target_link_libraries(unit_tests PRIVATE
 )
 
 if(REXGLUE_USE_VULKAN)
-    target_sources(unit_tests PRIVATE graphics/vulkan_surface_test.cpp)
+    target_sources(unit_tests PRIVATE graphics/vulkan_surface_test.cpp
+                                      graphics/vulkan_driver_cache_test.cpp)
     target_link_libraries(unit_tests PRIVATE Vulkan::Headers)
 endif()
 

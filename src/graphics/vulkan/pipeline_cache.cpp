@@ -452,22 +452,22 @@ void VulkanPipelineCache::N8Open(const std::filesystem::path& root, uint32_t tit
   }
   if (!n1_driver_cache_) return;
   auto bytes = n8::Read(n8_base_ / "device.cache",id);
-  if (bytes.empty()) return;
+  if (!bytes) return;
   const auto proc = dev->vulkan_instance()->functions().vkGetDeviceProcAddr;
   auto create = reinterpret_cast<PFN_vkCreatePipelineCache>(proc(dev->device(),"vkCreatePipelineCache"));
   auto merge = reinterpret_cast<PFN_vkMergePipelineCaches>(proc(dev->device(),"vkMergePipelineCaches"));
   if (!create || !merge) return;
   VkPipelineCacheCreateInfo info{};
   info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-  info.initialDataSize = bytes.size();
-  info.pInitialData = bytes.data();
+  info.initialDataSize = bytes.size;
+  info.pInitialData = bytes.storage.get();
   VkPipelineCache loaded = VK_NULL_HANDLE;
   VkResult rc = create(dev->device(),&info,nullptr,&loaded);
   if (rc == VK_SUCCESS) {
     rc = merge(dev->device(),n1_driver_cache_,1,&loaded);
     n1_destroy_cache_(dev->device(),loaded,nullptr);
   }
-  REXGPU_INFO("[n8-vk] restore_bytes={} result={}",bytes.size(),int(rc));
+  REXGPU_INFO("[n8-vk] restore_bytes={} result={}",bytes.size,int(rc));
 }
 
 // Only the joined storage writer takes snapshots. The cache has Vulkan's
@@ -491,22 +491,31 @@ void VulkanPipelineCache::N8Checkpoint() {
     file.close();
     if (file) std::filesystem::rename(n8_base_ / "costs.tmp",n8_base_ / "costs.txt",ec);
   }
-  if (!n1_driver_cache_) return;
-  auto* dev = command_processor_.GetVulkanDevice();
+}
+
+namespace {
+// The size query is only an estimate. Reject incomplete transfers and retain
+// the previous file even if the driver changes its data between the calls.
+void SaveDriverCache(const ui::vulkan::VulkanDevice* dev, VkPipelineCache cache,
+                     const std::filesystem::path& root, bool lifecycle_boundary) {
+  if (!cache || root.empty()) return;
   auto get = reinterpret_cast<PFN_vkGetPipelineCacheData>(
-     dev->vulkan_instance()->functions().vkGetDeviceProcAddr(dev->device(),"vkGetPipelineCacheData"));
+      dev->vulkan_instance()->functions().vkGetDeviceProcAddr(dev->device(),
+                                                              "vkGetPipelineCacheData"));
   size_t size = 0;
-  if (!get || get(dev->device(),n1_driver_cache_,&size,nullptr)!=VK_SUCCESS ||
-      size>n8::kLimit || size<=sizeof(VkPipelineCacheHeaderVersionOne)) {
-    REXGPU_INFO("[n8-vk] metadata_only size={} learned={}",size,costs.size());
+  if (!get || get(dev->device(), cache, &size, nullptr) != VK_SUCCESS ||
+      !n8::CanSnapshot(size, lifecycle_boundary)) {
+    REXGPU_INFO("[n8-vk] metadata_only size={} boundary={}", size, lifecycle_boundary);
     return;
   }
-  std::vector<uint8_t> bytes(size);
-  if (get(dev->device(),n1_driver_cache_,&size,bytes.data())!=VK_SUCCESS || size>bytes.size()) return;
-  bytes.resize(size);
-  const bool saved = n8::Write(n8_base_ / "device.cache",N8Identity(dev),bytes);
-  REXGPU_INFO("[n8-vk] snapshot_bytes={} saved={} learned={}",size,saved,costs.size());
+  const size_t capacity = size;
+  std::unique_ptr<uint8_t[]> bytes(new (std::nothrow) uint8_t[capacity]);
+  if (!bytes || get(dev->device(), cache, &size, bytes.get()) != VK_SUCCESS ||
+      size > capacity || !n8::CanSnapshot(size, lifecycle_boundary)) return;
+  const bool saved = n8::Write(root / "device.cache", N8Identity(dev), {bytes.get(), size});
+  REXGPU_INFO("[n8-vk] snapshot_bytes={} saved={} boundary={}", size, saved, lifecycle_boundary);
 }
+}  // namespace
 
 void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& cache_root,
                                                   uint32_t title_id, bool blocking) {
@@ -3919,11 +3928,16 @@ void VulkanPipelineCache::StorageWriteThread() {
   bool flush_shaders = false;
   bool flush_pipelines = false;
   using Clock = std::chrono::steady_clock;
+  // This writer is started only after all preload workers have joined.
+  bool first_checkpoint = true;
   bool dirty = n8_enabled_;
   auto next = Clock::now();
   while (true) {
     if (dirty && Clock::now() >= next) {
       N8Checkpoint();
+      SaveDriverCache(command_processor_.GetVulkanDevice(), n1_driver_cache_, n8_base_,
+                      first_checkpoint);
+      first_checkpoint = false;
       dirty = false;
       next = Clock::now() + std::chrono::seconds(60);
     }
@@ -3972,7 +3986,10 @@ void VulkanPipelineCache::StorageWriteThread() {
         if (flush_shaders || flush_pipelines) continue;
         if (storage_write_thread_shutdown_) {
           lock.unlock();
-          if (n8_enabled_) N8Checkpoint();
+          if (n8_enabled_) {
+            N8Checkpoint();
+            SaveDriverCache(command_processor_.GetVulkanDevice(), n1_driver_cache_, n8_base_, true);
+          }
           return;
         }
         if (dirty) storage_write_request_cond_.wait_until(lock,next);
