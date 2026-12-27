@@ -20,6 +20,7 @@ add_executable(unit_tests
     graphics/texture_channels_test.cpp
     graphics/texture_transfer_test.cpp
     graphics/completed_queries_test.cpp
+    graphics/command_idle_test.cpp
     graphics/pipeline_completion_test.cpp
     graphics/shader_constant_overrides_test.cpp
     graphics/vertex_fetch_validity_test.cpp

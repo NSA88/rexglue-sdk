@@ -57,6 +57,8 @@
 
 #include "../fable2/fable2_draw_hacks.h"
 #include "completed_queries.h"
+#include "../command_idle.h"
+#include "../../frame_sync_trace.h"
 #include "light_probe.h"
 #include "edge_burst.h"
 #include "n1_index_binding.h"
@@ -5847,12 +5849,32 @@ void VulkanCommandProcessor::DeliverCompletedOcclusionQueries() {
 }
 
 void VulkanCommandProcessor::OnWaitTick() {
-  // The guest may poll for query results while no commands arrive.
-  if (occlusion_queries_pending_.empty() || device_lost_) {
+  // Only a closed submission can make progress while the ring is empty.
+  auto& poll = command_idle::poll;
+  poll.pending = false;
+  if (device_lost_ || occlusion_queries_pending_.empty() ||
+      occlusion_queries_pending_.front().submission >= GetCurrentSubmission()) {
     return;
   }
-  CheckSubmissionFenceAndDeviceLoss(0);
-  DeliverCompletedOcclusionQueries();
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  const auto start = sync_trace::Now();
+  auto& timing = sync_trace::queue;
+  ++timing.polls;
+  const auto queued = occlusion_queries_pending_.size();
+#endif
+  // This is a nonblocking fence check. The completion path drains ready
+  // results itself. Do not query or deliver the same range twice.
+  if (occlusion_queries_pending_.front().submission <= submission_completed_) {
+    DeliverCompletedOcclusionQueries();
+  } else {
+    CheckSubmissionFenceAndDeviceLoss(0);
+  }
+  poll.pending = !device_lost_ && !occlusion_queries_pending_.empty() &&
+                 occlusion_queries_pending_.front().submission < GetCurrentSubmission();
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  timing.completions += queued - occlusion_queries_pending_.size();
+  timing.checks += sync_trace::Now() - start;
+#endif
 }
 
 void VulkanCommandProcessor::DisableHostOcclusionQueries() {

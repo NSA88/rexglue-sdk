@@ -22,6 +22,9 @@
 #include <rex/ui/presenter.h>
 #include <rex/ui/window.h>
 
+#include "paint_wake.h"
+#include "../frame_sync_trace.h"
+
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
 #include <ffx_api/ffx_api.h>
 #include <ffx_api/ffx_upscale.h>
@@ -515,9 +518,17 @@ void Presenter::PaintFromUIThread(bool force_paint) {
       // in a way so that the UI won't be stealing all the remaining GPU
       // resources if it's repainted continuously, and the window system itself
       // doesn't limit the frame rate.
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+      const auto tick_start = sync_trace::Now();
+#endif
       WaitForUITickFromUIThread();
-
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+      sync_trace::paint.ui_wait = sync_trace::Now() - tick_start;
+#endif
       paint_result = PaintAndPresent(draw_ui);
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+      sync_trace::paint.ui_wait = 0;
+#endif
       if (paint_result == PaintResult::kNotPresentedConnectionOutdated) {
         // Nothing reached the screen because the swapchain or the surface has
         // become invalid (in Vulkan, VK_ERROR_OUT_OF_DATE_KHR,
@@ -1483,12 +1494,14 @@ bool Presenter::RequestPaintOrConnectionRecoveryViaWindow(bool force_ui_thread_p
   // theoretically. For safety, check whether the window exists unconditionally.
   assert_not_null(window_);
   assert_not_null(surface_);
-  if (ui_thread_paint_requested_.exchange(true, std::memory_order_relaxed)) {
-    // Invalidation pending already, no need to do it twice.
-    return false;
-  }
+  // An ordinary repaint may already be queued while the UI thread sleeps
+  // on a monitor tick. Upgrade that request without posting a second event.
+  const bool pending = ui_thread_paint_requested_.exchange(true, std::memory_order_relaxed);
   if (force_ui_thread_paint_tick) {
     ForceUIThreadPaintTick();
+  }
+  if (pending) {
+    return false;
   }
   window_->RequestPaint();
   return true;
@@ -1683,8 +1696,8 @@ void Presenter::WaitForUITickFromUIThread() {
 
 void Presenter::ForceUIThreadPaintTick() {
 #if REX_PLATFORM_WIN32
-  std::scoped_lock<std::mutex> dxgi_ui_tick_lock(dxgi_ui_tick_mutex_);
-  dxgi_ui_tick_force_requested_ = true;
+  paint_detail::RequestTick(dxgi_ui_tick_mutex_, dxgi_ui_tick_signal_condition_,
+                            dxgi_ui_tick_force_requested_);
 #endif  // XE_PLATFORM
 }
 
@@ -1847,13 +1860,16 @@ void Presenter::DXGIUITickThread() {
     // Wait for vertical blank, with the mutex unlocked (holding a new reference
     // to the current output while it's happening) so subscribers can still do
     // early-out checks.
-    bool wait_succeeded;
-    {
-      Microsoft::WRL::ComPtr<IDXGIOutput> dxgi_output = dxgi_ui_tick_output_;
-      dxgi_ui_tick_lock.unlock();
-      wait_succeeded = SUCCEEDED(dxgi_ui_tick_output_->WaitForVBlank());
-    }
+    Microsoft::WRL::ComPtr<IDXGIOutput> dxgi_output = dxgi_ui_tick_output_;
+    dxgi_ui_tick_lock.unlock();
+    const bool wait_succeeded = SUCCEEDED(dxgi_output->WaitForVBlank());
     dxgi_ui_tick_lock.lock();
+    // A monitor change may have replaced the member while the lock was
+    // released. A stale completion must never clear the replacement.
+    if (dxgi_output.Get() != dxgi_ui_tick_output_.Get()) {
+      dxgi_ui_tick_signal_condition_.notify_all();
+      continue;
+    }
     if (wait_succeeded) {
       ++dxgi_ui_tick_last_vblank_;
     } else {

@@ -57,6 +57,8 @@
 #include <rex/graphics/precise_sleeper.h>
 #include "fable2_pacing.h"
 #include "n1_command_wake.h"
+#include "command_idle.h"
+#include "../frame_sync_trace.h"
 #include <cstdlib>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/sampler_info.h>
@@ -243,8 +245,13 @@ bool QueueSwitch(const char* key) {
   const char* value = std::getenv(key);
   return value && std::strcmp(value, "1") == 0;
 }
-const bool n1_queue_enabled = !QueueSwitch("FABLE_N1_NO_QUEUE");
 const bool n1_profile = QueueSwitch("FABLE_N1_PROFILE");
+#if defined(REX_LOCAL_FRAME_TRACE)
+constexpr bool time_wake = true;
+#else
+const bool time_wake = n1_profile;
+#endif
+const bool n1_queue_enabled = !QueueSwitch("FABLE_N1_NO_QUEUE");
 // A single GPU plugin services the game. Producers touch only these aggregate
 // counters during diagnostic runs. The other totals belong to the consumer.
 struct alignas(64) N1PublishStats {
@@ -604,6 +611,7 @@ void CommandProcessor::WorkerThreadMain() {
 #if defined(_WIN32) && defined(_M_X64)
       const uint32_t spin_limit = n1_queue_enabled ? poll_budget.limit() : 64;
       bool blocked = false;
+      command_idle::poll = {};
       if (n1_profile) ++n1_wait.gaps;
 #endif
       uint32_t loop_count = 0;
@@ -613,15 +621,21 @@ void CommandProcessor::WorkerThreadMain() {
           ++loop_count;
           _mm_pause();
         } else {
-          const uint32_t wait_start = n1_profile ? n1_queue::Micros() : 0;
+          // A guest waiting for an occlusion result may not publish the
+          // next command until that result arrives. Check once before the
+          // first sleep. WaitIfEmpty rechecks publication after the poll.
+          if (!blocked && n1_queue_enabled) {
+            OnWaitTick();
+          }
+          const uint32_t wait_start = time_wake ? n1_queue::Micros() : 0;
           rex::thread::WaitResult status = rex::thread::WaitResult::kFailed;
           auto sleep = [this, &status]() {
             status = rex::thread::Wait(write_ptr_index_event_.get(), true,
-                                       std::chrono::milliseconds(5));
+                                       std::chrono::milliseconds(command_idle::poll.NextMillis()));
           };
           n1_queue::Result result;
           if (n1_queue_enabled) {
-            result = n1_queue::WaitIfEmpty(write_ptr_wait_slot_, n1_profile, [this]() {
+            result = n1_queue::WaitIfEmpty(write_ptr_wait_slot_, time_wake, [this]() {
               const auto w = write_ptr_index_.load();
               return worker_running_.load() && !has_pending_fns_.load(std::memory_order_acquire) &&
                      (w == 0xBAADF00D || w == read_ptr_index_);
@@ -630,6 +644,19 @@ void CommandProcessor::WorkerThreadMain() {
             sleep();
             result.waited = true;
           }
+#if defined(REX_LOCAL_FRAME_TRACE)
+          if (result.waited) {
+            auto& timing = sync_trace::queue;
+            ++timing.sleeps;
+            if (result.timed) {
+              timing.before += result.before_us;
+              timing.after += result.after_us;
+              timing.peak_after = std::max<uint64_t>(timing.peak_after, result.after_us);
+            } else {
+              timing.no_signal += n1_queue::Micros() - wait_start;
+            }
+          }
+#endif
           if (n1_profile) {
             const uint32_t elapsed = n1_queue::Micros() - wait_start;
             n1_wait.add(result);
@@ -758,7 +785,7 @@ void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_s
 void CommandProcessor::UpdateWritePointer(uint32_t value) {
   write_ptr_index_.store(value);
 #if defined(_WIN32) && defined(_M_X64)
-  const bool signal = !n1_queue_enabled || n1_queue::ClaimWake(write_ptr_wait_slot_, n1_profile);
+  const bool signal = !n1_queue_enabled || n1_queue::ClaimWake(write_ptr_wait_slot_, time_wake);
   if (n1_profile) {
     n1_publish.writes.fetch_add(1, std::memory_order_relaxed);
     if (signal) n1_publish.signals.fetch_add(1, std::memory_order_relaxed);
@@ -2243,6 +2270,9 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
 
   // One frame recorder row per guest swap, ending once the swap is issued.
   // The level follows the cvar here, so it can change while the game runs.
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  sync_trace::queue.Finish();
+#endif
   rex_frame_recorder_end_frame();
   const auto record_level = static_cast<uint32_t>(std::max(0, REXCVAR_GET(frame_recorder)));
   rex_frame_recorder_set_level(record_level);

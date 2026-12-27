@@ -30,6 +30,7 @@
 #include <rex/ui/vulkan/util.h>
 
 #include "vulkan_surface.h"
+#include "../../frame_sync_trace.h"
 
 #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
 #include <ffx_api/ffx_api.h>
@@ -1515,6 +1516,10 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
 }
 
 Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_drawers) {
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  auto& paint_trace = sync_trace::paint;
+  paint_trace.begin = sync_trace::Now();
+#endif
   // Present gates. Vsync present gate (see Presenter::VsyncPresentGateAllows):
   // when the `vsync` cvar is enabled, at most one present into the swapchain
   // is allowed per host vblank. Guest vblank pacer (see
@@ -1614,9 +1619,19 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
 #else
   constexpr uint64_t kAcquireTimeoutNs = UINT64_MAX;
 #endif
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  paint_trace.acquire_begin = sync_trace::Now();
+#endif
   VkResult acquire_result =
       dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, kAcquireTimeoutNs, acquire_semaphore,
                                 VK_NULL_HANDLE, &swapchain_image_index);
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  paint_trace.acquire_end = sync_trace::Now();
+  if (acquire_result != VK_SUCCESS && acquire_result != VK_SUBOPTIMAL_KHR) {
+    paint_trace.submit_begin = paint_trace.submit_end = paint_trace.present_begin = 0;
+    paint_trace.Finish(0, uint32_t(acquire_result));
+  }
+#endif
   switch (acquire_result) {
     case VK_TIMEOUT:
     case VK_NOT_READY:
@@ -2247,6 +2262,9 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   submit_info.commandBufferCount = command_buffer_count;
   submit_info.pCommandBuffers = command_buffers;
   submit_info.signalSemaphoreCount = 1;
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  paint_trace.submit_begin = sync_trace::Now();
+#endif
   submit_info.pSignalSemaphores = &present_semaphore;
   {
     VulkanSubmissionTracker::FenceAcquisition fence_acqusition(
@@ -2290,6 +2308,9 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     }
   }
 
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  paint_trace.submit_end = sync_trace::Now();
+#endif
   VkPresentInfoKHR present_info;
   present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
   present_info.pNext = nullptr;
@@ -2299,12 +2320,18 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   present_info.pSwapchains = &paint_context_.swapchain;
   present_info.pImageIndices = &swapchain_image_index;
   present_info.pResults = nullptr;
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  paint_trace.present_begin = sync_trace::Now();
+#endif
   VkResult present_result;
   {
     const VulkanDevice::Queue::Acquisition queue_acquisition =
         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
     present_result = dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
   }
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+  paint_trace.Finish(actual_submission, uint32_t(present_result));
+#endif
   if (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR) {
     VsyncPresentGateNotePresent();
     HostFrameLimitNotePresent();

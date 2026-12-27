@@ -12,6 +12,7 @@
 #include <rex/graphics/graphics_system.h>
 #include "fable2_pacing.h"
 #include "../n1_vblank.h"
+#include "../frame_sync_trace.h"
 
 #include <algorithm>
 #include <cctype>
@@ -308,6 +309,11 @@ uint32_t GraphicsSystem::ReadRegister(uint32_t addr) {
   uint32_t r = (addr & 0xFFFF) / 4;
 
   switch (r) {
+#if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
+    case 0x01C4:  // Guest MMIO reads of CP_RB_RPTR, separate from RAM writeback.
+      sync_trace::read_pointer_reads.fetch_add(1, std::memory_order_relaxed);
+      break;
+#endif
     case 0x0F00:  // RB_EDRAM_TIMING
       return 0x08100748;
     case 0x0F01:  // RB_BC_CONTROL
