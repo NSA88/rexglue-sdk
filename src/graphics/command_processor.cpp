@@ -58,6 +58,7 @@
 #include "fable2_pacing.h"
 #include "n1_command_wake.h"
 #include "command_idle.h"
+#include "command_stream.h"
 #include "../frame_sync_trace.h"
 #include <cstdlib>
 #include <rex/graphics/pipeline/texture/info.h>
@@ -631,7 +632,7 @@ void CommandProcessor::WorkerThreadMain() {
           rex::thread::WaitResult status = rex::thread::WaitResult::kFailed;
           auto sleep = [this, &status]() {
             status = rex::thread::Wait(write_ptr_index_event_.get(), true,
-                                       std::chrono::milliseconds(command_idle::poll.NextMillis()));
+                                       std::chrono::milliseconds(command_idle::poll.NextMillis(n1_queue_enabled)));
           };
           n1_queue::Result result;
           if (n1_queue_enabled) {
@@ -666,6 +667,7 @@ void CommandProcessor::WorkerThreadMain() {
           if (result.waited) {
             blocked = true;
             const uint32_t tick_start = n1_profile ? n1_queue::Micros() : 0;
+            command_idle::poll.WaitFinished(status == rex::thread::WaitResult::kTimeout);
             OnWaitTick();  // Still poll outstanding visibility queries on timeout.
             if (n1_profile) n3_queue.frame.tick += n1_queue::Micros() - tick_start;
           }
@@ -756,6 +758,8 @@ bool CommandProcessor::Restore(::rex::stream::ByteStream* stream) {
   read_ptr_update_freq_ = stream->Read<uint32_t>();
   read_ptr_writeback_ptr_ = stream->Read<uint32_t>();
   write_ptr_index_.store(stream->Read<uint32_t>());
+  // Restore is also a publication. It may resume a parked worker.
+  write_ptr_index_event_->Set();
 
   return true;
 }
@@ -1113,17 +1117,30 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
 void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
 
-  // Execute commands!
+  if (!count) return;
   memory::RingBuffer reader(memory_->TranslatePhysical(ptr), count * sizeof(uint32_t));
   reader.set_write_offset(count * sizeof(uint32_t));
+  // Unlike the primary ring there is no guest read-pointer writeback
+  // between these packets. Never look through a register write or a jump.
+  uint32_t remaining = count;
   do {
-    if (!ExecutePacket(&reader)) {
+    const auto prefix = command_stream::ReadPrefix(
+        reinterpret_cast<const uint8_t*>(reader.read_ptr()), remaining);
+    if (prefix.headers) {
+      reader.AdvanceRead(prefix.headers * sizeof(uint32_t));
+      work_stats_.packets += prefix.headers;
+      if (prefix.words) {
+        WriteRegisterRangeFromRing(&reader, prefix.first, prefix.words);
+      }
+    }
+    if (!prefix.words && prefix.headers < remaining && !ExecutePacket(&reader)) {
       // Return up a level if we encounter a bad packet.
       REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
       assert_always();
       break;
     }
-  } while (reader.read_count());
+    remaining = static_cast<uint32_t>(reader.read_count() / sizeof(uint32_t));
+  } while (remaining);
 }
 
 void CommandProcessor::ExecutePacket(uint32_t ptr, uint32_t count) {

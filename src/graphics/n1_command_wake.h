@@ -42,7 +42,7 @@ inline Result WaitIfEmpty(Slot& slot, bool measure, StillEmpty empty, Sleep slee
   }
   const uint32_t stamp = slot.exchange(kActive);
   if (measure && stamp > kClaimed) {
-    // Wrap is intentional. A 5 ms poll is much shorter than 2^32 microseconds.
+    // Wrap is intentional. A bounded idle poll is much shorter than 2^32 microseconds.
     const uint32_t total = Micros() - start;
     const uint32_t before = stamp - start;
     if (before <= total) {

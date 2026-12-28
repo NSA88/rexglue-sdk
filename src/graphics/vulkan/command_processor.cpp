@@ -58,6 +58,7 @@
 #include "../fable2/fable2_draw_hacks.h"
 #include "completed_queries.h"
 #include "../command_idle.h"
+#include "../command_stream.h"
 #include "../../frame_sync_trace.h"
 #include "light_probe.h"
 #include "edge_burst.h"
@@ -2629,6 +2630,19 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
   }
   uint32_t end_index = start_index + num_registers - 1;
 
+#ifdef NDEBUG
+  // Avoid one virtual WriteRegister per state word. Debug retains unknown
+  // register diagnostics. Scratch, coherency, gamma and shaders stay separate.
+  static_assert(XE_GPU_REG_RB_SURFACE_INFO == 0x2000 && XE_GPU_REG_SCRATCH_REG7 < 0x2000 &&
+                XE_GPU_REG_COHER_STATUS_HOST < 0x2000 && XE_GPU_REG_DC_LUT_RW_INDEX < 0x2000 &&
+                XE_GPU_REG_DC_LUT_SEQ_COLOR < 0x2000 && XE_GPU_REG_DC_LUT_PWL_DATA < 0x2000 &&
+                XE_GPU_REG_DC_LUT_30_COLOR < 0x2000 && XE_GPU_REG_SHADER_CONSTANT_000_X >= 0x2400);
+  if (command_stream::IsPlainState(start_index, num_registers)) {
+    command_stream::WriteState(register_file_->values + start_index, base, num_registers);
+    return;
+  }
+#endif
+
   auto range_has_any_constant_usage = [](const uint64_t* usage_map, uint32_t first_constant,
                                          uint32_t last_constant) -> bool {
     if (first_constant > last_constant) {
@@ -2743,6 +2757,13 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
     uint32_t* dest = register_file_->values + start_index;
     uint32_t first_changed = UINT32_MAX, last_changed = 0;
     uint32_t i = 0;
+    if (num_registers == 6) {
+      const auto changed = command_stream::UpdateSix(dest, base);
+      if (!changed) return;
+      first_changed = std::countr_zero(changed);
+      last_changed = 31u - std::countl_zero(changed);
+      i = 6;
+    }
 #if defined(__AVX2__)
     // 8 at a time: byte swap, compare, store, and note the first and last
     // changed register.
@@ -5876,6 +5897,9 @@ void VulkanCommandProcessor::OnWaitTick() {
   // Only a closed submission can make progress while the ring is empty.
   auto& poll = command_idle::poll;
   poll.pending = false;
+  // Only the command worker can submit more queries. Ring writes,
+  // callbacks and shutdown wake its event independently of the timeout.
+  poll.can_back_off = !device_lost_;
   if (device_lost_ || occlusion_queries_pending_.empty() ||
       occlusion_queries_pending_.front().submission >= GetCurrentSubmission()) {
     return;
