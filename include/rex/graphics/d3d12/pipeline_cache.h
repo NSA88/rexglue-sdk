@@ -30,6 +30,7 @@
 #include <rex/graphics/d3d12/shader.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/shader/dxbc_translator.h>
+#include <rex/graphics/pipeline_creation_queue.h>
 #include <rex/graphics/primitive_processor.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
@@ -97,11 +98,9 @@ class PipelineCache {
     return reinterpret_cast<const Pipeline*>(handle)->state.load(std::memory_order_acquire);
   }
 
-  // Blocks until the pipeline, queued for background creation, has been created
-  // or its creation has failed, creating queued pipelines on the calling thread
-  // in priority order in the meantime. Used instead of skipping a draw whose
-  // pipeline isn't ready yet. Gives up after timeout_ms. Returns whether the
-  // pipeline is available.
+  // Create only the pipeline requested by this draw, or wait up to timeout_ms
+  // for its current worker. A synchronous driver compilation cannot be timed
+  // out. Returns whether the real pipeline is available.
   bool WaitForPipeline(void* handle, uint32_t timeout_ms);
 
  private:
@@ -403,13 +402,13 @@ class PipelineCache {
 
   // Pipeline creation threads.
   void CreationThread(size_t thread_index);
+  void CreateQueuedPipeline(Pipeline* pipeline);
   void CreateQueuedPipelinesOnProcessorThread();
   std::mutex creation_request_lock_;
   std::condition_variable creation_request_cond_;
   // Protected with creation_request_lock_, notify_one creation_request_cond_
   // when set.
-  std::priority_queue<Pipeline*, std::vector<Pipeline*>, PipelineCreationPriorityComparator>
-      creation_queue_;
+  PipelineCreationQueue<Pipeline*, PipelineCreationPriorityComparator> creation_queue_;
   // Number of threads that are currently creating a pipeline - incremented when
   // a pipeline is dequeued (the completion event can't be triggered before this
   // is zero). Protected with creation_request_lock_.

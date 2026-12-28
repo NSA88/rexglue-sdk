@@ -1,3 +1,5 @@
+#include <rex/graphics/pipeline_creation_queue.h>
+#include <functional>
 #include "graphics/vulkan/pipeline_records.h"
 #include <atomic>
 #include <cstdint>
@@ -52,4 +54,51 @@ TEST_CASE("Shared Vulkan cache retains other GPUs' records up to the first inval
   CHECK(SelectPipelineRecords(records, valid, supported) == 0);
   CHECK(records.empty());
   CHECK(SelectPipelineRecords(records, valid, supported) == 0);
+}
+
+TEST_CASE("A draw takes just its pipeline and keeps other priorities intact",
+          "[graphics][pipeline_completion]") {
+  using Jobs = rex::graphics::PipelineCreationQueue<int, std::less<int>>;
+  for (int target = 0; target < 47; ++target) {
+    Jobs jobs;
+    for (int index = 0; index < 47; ++index) {
+      jobs.push((index * 19) % 47);
+    }
+    int out = -1;
+    auto requested = [target](int n) { return n == target; };
+    REQUIRE(jobs.TakeRequested(out, requested));
+    REQUIRE(out == target);
+    CHECK_FALSE(jobs.TakeRequested(out, requested));
+    REQUIRE(jobs.size() == 46);
+    for (int other = 46; other >= 0; --other) {
+      if (other != target) {
+        REQUIRE(jobs.top() == other);
+        jobs.pop();
+      }
+    }
+  }
+}
+
+TEST_CASE("Pipeline wait ends when its worker returns even with unrelated work active",
+          "[graphics][pipeline_completion]") {
+  using Clock = std::chrono::steady_clock;
+  rex::graphics::PipelineCreationQueue<int*, std::less<int*>> jobs;
+  int wanted = 0, unrelated = 0;
+  std::mutex mutex;
+  std::unique_lock<std::mutex> lock(mutex);
+  jobs.StartWorker(0, &unrelated);
+  jobs.StartWorker(2, &wanted);
+  CHECK_FALSE(jobs.WaitForWorker(lock, &wanted, Clock::now()));
+  std::thread worker([&] {
+    std::lock_guard<std::mutex> guard(mutex);
+    jobs.FinishWorker(2);
+  });
+  const bool ready = jobs.WaitForWorker(lock, &wanted, Clock::now() + std::chrono::seconds(5));
+  lock.unlock();
+  worker.join();
+  lock.lock();
+  CHECK(ready);
+  CHECK_FALSE(jobs.WaitForWorker(lock, &unrelated, Clock::now()));
+  jobs.FinishWorker(0);
+  CHECK(jobs.WaitForWorker(lock, &unrelated, Clock::now()));
 }

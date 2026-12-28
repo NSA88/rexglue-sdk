@@ -3782,6 +3782,7 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
       }
       creation_arguments = creation_queue_.top();
       creation_queue_.pop();
+      creation_queue_.StartWorker(thread_index, &creation_arguments.pipeline->second);
       ++creation_threads_busy_;
     }
 
@@ -3789,6 +3790,7 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
 
     {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
+      creation_queue_.FinishWorker(thread_index);
       --creation_threads_busy_;
     }
   }
@@ -3839,46 +3841,24 @@ bool VulkanPipelineCache::WaitForPipeline(void* handle, uint32_t timeout_ms) {
   }
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 
-  // Help creating the queued pipelines (highest priority first) until the needed
-  // one exists, or has been attempted.
-  while (!is_ready() && std::chrono::steady_clock::now() < deadline) {
-    PipelineCreationArguments creation_arguments;
-    {
-      std::lock_guard<std::mutex> lock(creation_request_lock_);
-      if (creation_queue_.empty()) {
-        break;
+  if (!timeout_ms) {
+    return false;
+  }
+  PipelineCreationArguments job;
+  bool claimed = false;
+  {
+    std::unique_lock<std::mutex> lock(creation_request_lock_);
+    if (!is_ready() && std::chrono::steady_clock::now() < deadline) {
+      claimed = creation_queue_.TakeRequested(job, [target](const PipelineCreationArguments& entry) {
+        return &entry.pipeline->second == target;
+      });
+      if (!claimed) {
+        creation_queue_.WaitForWorker(lock, target, deadline);
       }
-      creation_arguments = creation_queue_.top();
-      creation_queue_.pop();
-    }
-    CreateQueuedPipeline(creation_arguments);
-    if (&creation_arguments.pipeline->second == target) {
-      break;
     }
   }
-
-  // The pipeline may be being created by a background thread - wait for the
-  // threads to finish, the same way as when waiting for all queued pipelines.
-  while (!is_ready()) {
-    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-        deadline - std::chrono::steady_clock::now());
-    if (remaining.count() <= 0) {
-      break;
-    }
-    bool await_creation_completion_event;
-    {
-      std::lock_guard<std::mutex> lock(creation_request_lock_);
-      await_creation_completion_event = creation_threads_busy_ != 0;
-      if (await_creation_completion_event) {
-        creation_completion_event_->Reset();
-        creation_completion_set_event_ = true;
-      }
-    }
-    if (!await_creation_completion_event) {
-      break;
-    }
-    creation_request_cond_.notify_one();
-    rex::thread::Wait(creation_completion_event_.get(), false, remaining);
+  if (claimed) {
+    CreateQueuedPipeline(job);
   }
   return is_ready() && target->pipeline.load(std::memory_order_acquire) != VK_NULL_HANDLE;
 }
