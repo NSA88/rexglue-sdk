@@ -21,6 +21,7 @@
 #include <rex/system/xfile.h>
 #include <rex/thread/mutex.h>
 
+#include <atomic>
 #include <span>
 #include <type_traits>
 
@@ -37,17 +38,14 @@ namespace {
 // rex/system/xfile.h). Allows the host application to rewrite file bytes in
 // the guest read buffer after they were read (content substitution without
 // touching the files on disk).
-struct XFilePostReadHook {
-  void (*fn)(const char* path, uint8_t* host_buffer, size_t bytes_read, uint64_t byte_offset,
-             uint32_t guest_address) = nullptr;
-};
-XFilePostReadHook g_xfile_post_read_hook;
+using XFilePostReadHook = void (*)(const char*, uint8_t*, size_t, uint64_t, uint32_t);
+std::atomic<XFilePostReadHook> g_xfile_post_read_hook{nullptr};
 }  // namespace
 
 extern "C" void RexSetXFilePostReadHook(void (*fn)(const char* path, uint8_t* host_buffer,
                                                    size_t bytes_read, uint64_t byte_offset,
                                                    uint32_t guest_address)) {
-  g_xfile_post_read_hook.fn = fn;
+  g_xfile_post_read_hook.store(fn, std::memory_order_release);
 }
 
 XFile::XFile(KernelState* kernel_state, rex::filesystem::File* file, bool synchronous)
@@ -197,17 +195,20 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
           result = file_->ReadSync(std::span<uint8_t>(host_buffer, buffer_length),
                                    size_t(byte_offset), &bytes_read);
           if (XSUCCEEDED(result)) {
-            if (buffer_physical_heap) {
-              buffer_physical_heap->TriggerCallbacks(
-                  rex::thread::global_critical_region::AcquireDirect(), buffer_guest_address,
-                  buffer_length, true, true);
-            }
-
-            if (g_xfile_post_read_hook.fn && bytes_read) {
-              g_xfile_post_read_hook.fn(path().c_str(), host_buffer, bytes_read, byte_offset,
-                                        buffer_guest_address);
-            }
-
+            // On a short read leave watches on the untouched suffix intact.
+            // A GPU upload triggered by invalidation must see the final bytes.
+            file_detail::PublishRead(
+                static_cast<uint32_t>(bytes_read), buffer_physical_heap != nullptr,
+                [&](uint32_t count) {
+                  if (auto hook = g_xfile_post_read_hook.load(std::memory_order_acquire)) {
+                    hook(path().c_str(), host_buffer, count, byte_offset, buffer_guest_address);
+                  }
+                },
+                [&](uint32_t count) {
+                  buffer_physical_heap->TriggerCallbacks(
+                      rex::thread::global_critical_region::AcquireDirect(), buffer_guest_address,
+                      count, true, true);
+                });
             position_ = byte_offset + bytes_read;
           }
         }

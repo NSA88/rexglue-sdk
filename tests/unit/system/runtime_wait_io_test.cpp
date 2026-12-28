@@ -89,3 +89,31 @@ TEST_CASE("Invalid and oversized waits are rejected before object lookup", "[sys
   CHECK(ValidWaitSet(kMaxWaitObjects, 1));
   CHECK_FALSE(ValidWaitSet(1, 2));
 }
+
+TEST_CASE("A physical read publishes only its completed, substituted bytes", "[system][scatter]") {
+  using rex::system::file_detail::PublishRead;
+  std::array<uint8_t, 8192> destination{};
+  uint32_t rewrites = 0;
+  uint32_t invalidations = 0;
+  auto rewrite = [&](uint32_t count) {
+    ++rewrites;
+    std::fill_n(destination.begin(), count, uint8_t{0x5a});
+  };
+  auto invalidate = [&](uint32_t count) {
+    ++invalidations;
+    REQUIRE(count == 4096);
+    CHECK(destination[0] == 0x5a);
+    CHECK(destination[count - 1] == 0x5a);
+    CHECK(destination[count] == 0);
+  };
+  PublishRead(0, true, rewrite, invalidate);
+  CHECK(rewrites == 0);
+  CHECK(invalidations == 0);
+  PublishRead(4096, true, rewrite, invalidate);
+  CHECK(rewrites == 1);
+  CHECK(invalidations == 1);
+  PublishRead(8192, false, rewrite, invalidate);
+  CHECK(rewrites == 2);
+  CHECK(invalidations == 1);
+  CHECK(destination.back() == 0x5a);
+}
