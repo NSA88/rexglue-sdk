@@ -1850,28 +1850,20 @@ rex::memory::PageAccess BaseHeap::QueryRangeAccess(uint32_t low_address, uint32_
   }
   uint32_t low_page_number = (low_address - heap_base_) >> page_size_shift_;
   uint32_t high_page_number = (high_address - heap_base_) >> page_size_shift_;
-  bool all_readable = true;
-  bool all_writable = true;
-  {
-    std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
-    for (uint32_t i = low_page_number; i <= high_page_number; ++i) {
-      uint32_t page_protect = page_table_[i].current_protect;
-      if (!(page_protect & memory::kMemoryProtectRead)) {
-        all_readable = false;
-      }
-      if (!(page_protect & memory::kMemoryProtectWrite) &&
-          !(page_protect & memory::kMemoryProtectWriteCombine)) {
-        all_writable = false;
-      }
-    }
+  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  if (low_page_number == high_page_number) {
+    // Scatter reads most frequently query a single 4 KiB segment.
+    return ToPageAccess(page_table_[low_page_number].current_protect);
   }
-  if (all_readable && all_writable) {
-    return rex::memory::PageAccess::kReadWrite;
-  } else if (all_readable) {
-    return rex::memory::PageAccess::kReadOnly;
-  } else {
-    return rex::memory::PageAccess::kNoAccess;
+  auto access = rex::memory::PageAccess::kReadWrite;
+  for (uint32_t i = low_page_number; i <= high_page_number; ++i) {
+    const auto page = ToPageAccess(page_table_[i].current_protect);
+    if (page == rex::memory::PageAccess::kNoAccess)
+      return page;
+    if (page == rex::memory::PageAccess::kReadOnly)
+      access = page;
   }
+  return access;
 }
 
 VirtualHeap::VirtualHeap() = default;
@@ -2165,12 +2157,14 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
   };
   auto global_lock = global_critical_region_.Acquire();
   // Protect-ahead often overlaps an upload already watched through this alias.
-  if (!enable_data_providers &&
-      watch_detail::AllWatched(system_page_first, system_page_last, [&](uint32_t block) {
-        return system_page_flags_[block].notify_on_invalidation;
-      })) {
-    return;
-  }
+  // Resume at the first new page rather than scanning the prefix a second time.
+  const auto pending_page = [&](uint32_t first) {
+    return watch_detail::FirstUnwatched(first, system_page_last, [&](uint32_t block) {
+      return system_page_flags_[block].notify_on_invalidation;
+    });
+  };
+  if (!enable_data_providers)
+    system_page_first = pending_page(system_page_first);
   for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
     // Check if need to enable callbacks for the page and raise its protection.
     //
@@ -2236,6 +2230,14 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
     } else if (!page_already_protected || (protect_run_first != UINT32_MAX &&
                                            i - protect_run_last > kMaxMergedGap)) {
       flush_protect_run();
+      // Only after closing the run may we jump over watched pages.
+      // Within a run each protection boundary must still be inspected.
+      if (page_already_protected && i < system_page_last) {
+        const auto next = pending_page(i + 1);
+        if (next == UINT32_MAX)
+          break;
+        i = next - 1;
+      }
     }
   }
   flush_protect_run();
@@ -2275,21 +2277,9 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
   uint32_t block_index_last = system_page_last >> 6;
 
   // Check if watching any page, whether need to call the callback at all.
-  bool any_watched = false;
-  for (uint32_t i = block_index_first; i <= block_index_last; ++i) {
-    uint64_t block = system_page_flags_[i].notify_on_invalidation;
-    if (i == block_index_first) {
-      block &= ~((uint64_t(1) << (system_page_first & 63)) - 1);
-    }
-    if (i == block_index_last && (system_page_last & 63) != 63) {
-      block &= (uint64_t(1) << ((system_page_last & 63) + 1)) - 1;
-    }
-    if (block) {
-      any_watched = true;
-      break;
-    }
-  }
-  if (!any_watched) {
+  if (!watch_detail::AnyWatched(system_page_first, system_page_last, [&](uint32_t block) {
+        return system_page_flags_[block].notify_on_invalidation;
+      })) {
     return false;
   }
 
@@ -2369,14 +2359,10 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
 
   // Mark pages as not write-watched.
   for (uint32_t i = block_index_first; i <= block_index_last; ++i) {
-    uint64_t mask = 0;
-    if (i == block_index_first) {
-      mask |= (uint64_t(1) << (system_page_first & 63)) - 1;
-    }
-    if (i == block_index_last && (system_page_last & 63) != 63) {
-      mask |= ~((uint64_t(1) << ((system_page_last & 63) + 1)) - 1);
-    }
-    system_page_flags_[i].notify_on_invalidation &= mask;
+    const auto mask = watch_detail::Mask(system_page_first, system_page_last, i);
+    auto& watched = system_page_flags_[i].notify_on_invalidation;
+    if (watched & mask)
+      watched &= ~mask;
   }
 
   return true;

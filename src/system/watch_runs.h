@@ -13,13 +13,26 @@ constexpr uint64_t Mask(uint32_t first, uint32_t last, uint32_t block) {
   return low & high;
 }
 
+// The memory lock keeps the words stable. Return the first page that
+// needs inspection, or UINT32_MAX for a range covered by prior uploads.
+// The caller only skips pages before a run starts, never inside a run.
 template <typename Bits>
-bool AllWatched(uint32_t first, uint32_t last, Bits bits) {
+uint32_t FirstUnwatched(uint32_t first, uint32_t last, Bits bits) {
   for (uint32_t block = first >> 6; block <= (last >> 6); ++block) {
-    const auto mask = Mask(first, last, block);
-    if ((bits(block) & mask) != mask) return false;
+    const uint64_t pending = ~bits(block) & Mask(first, last, block);
+    if (pending)
+      return block * 64 + std::countr_zero(pending);
   }
-  return true;
+  return UINT32_MAX;
+}
+
+template <typename Bits>
+bool AnyWatched(uint32_t first, uint32_t last, Bits bits) {
+  for (uint32_t block = first >> 6; block <= (last >> 6); ++block) {
+    if (bits(block) & Mask(first, last, block))
+      return true;
+  }
+  return false;
 }
 
 // Only watched, guest-writable pages require a protection change. Visit a gap
