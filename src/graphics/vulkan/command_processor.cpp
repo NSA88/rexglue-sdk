@@ -65,7 +65,7 @@
 #include "n3_vertex_batch.h"
 #include "n5_float_constants.h"
 #include "n6_descriptor_batch.h"
-#include "vertex_buffer_residency.h"
+#include "../vertex_buffer_residency.h"
 #include "../../n1_vblank.h"
 #include "descriptor_set_bind_merge.h"
 
@@ -1009,12 +1009,8 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
     active_occlusion_query_ = {};
     active_occlusion_query_.valid = true;
     CountFrameEvent(g_frame_events.occlusion_begun);
-    uint32_t host_index;
-    if (!BeginSubmission(true) || !AcquireOcclusionQueryIndex(host_index, true)) {
-      active_occlusion_query_.state = OcclusionQueryState::kUnmeasurable;
-      return true;
-    }
-    active_occlusion_query_.host_index = host_index;
+    // Defer the slot and any pool reset until a real draw survives validation.
+    // A guest begin followed by end alone must not open a submission.
     active_occlusion_query_.state = OcclusionQueryState::kWaitingForDraw;
     return true;
   }
@@ -1023,6 +1019,12 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
   active_occlusion_query_ = {};
   if (query.valid && query.state == OcclusionQueryState::kInRenderPass) {
     deferred_command_buffer_->CmdVkEndQuery(occlusion_query_pool_, query.host_index);
+    if (query.missed_draw) {
+      // The old segments never receive an end address, so late results
+      // cannot overwrite this guest-visible fallback.
+      ReportOcclusionResult(sample_count_addr, false, 0);
+      return true;
+    }
     if (query.segments) query.segments->Issue();
     occlusion_queries_pending_.push_back(PendingOcclusionQuery{
         sample_count_addr, query.host_index, GetCurrentSubmission(), query.segments});
@@ -1030,17 +1032,16 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
     CountFrameEvent(g_frame_events.occlusion_measured);
     return true;
   }
-  if (query.valid && query.state == OcclusionQueryState::kWaitingForDraw && query.segments) {
-    // All draws were in earlier passes. Their fences may have signalled
-    // before the guest submitted its end packet.
-    if (auto result = query.segments->Finish(sample_count_addr)) {
+  if (query.valid && query.state == OcclusionQueryState::kWaitingForDraw) {
+    if (auto result = FinishWaitingQuery(sample_count_addr, query.segments.get(),
+                                         query.missed_draw)) {
       ReportOcclusionResult(result->address, result->available, result->samples);
     }
-    CountFrameEvent(g_frame_events.occlusion_measured);
+    if (!query.missed_draw)
+      CountFrameEvent(g_frame_events.occlusion_measured);
     return true;
   }
-  // Nothing was measured (no begin, nothing drawn, or the query couldn't be
-  // kept): report the object as visible.
+  // No matching begin or the query couldn't be kept. Fail open.
   WriteGuestOcclusionResult(sample_count_addr, visible_samples);
   CountFrameEvent(g_frame_events.occlusion_reported_visible);
   return true;
@@ -4202,6 +4203,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                                        IndexBufferInfo* index_buffer_info,
                                        bool major_mode_explicit) {
   REX_FRAME_ZONE(kDraw);
+  // Raw false returns (including invalid vertex fetch and failed upload)
+  // invalidate the sample count just like the logged draw failures.
+  const bool succeeded =
+      IssueDrawInternal(prim_type, index_count, index_buffer_info, major_mode_explicit);
+  return RecordOcclusionDrawResult(succeeded, active_occlusion_query_.missed_draw);
+}
+
+bool VulkanCommandProcessor::IssueDrawInternal(xenos::PrimitiveType prim_type, uint32_t index_count,
+                                               IndexBufferInfo* index_buffer_info,
+                                               bool major_mode_explicit) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -4593,14 +4604,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     // wait for the real pipeline instead, as on D3D12. Only the first use of a
     // pipeline can stall, as without async compilation.
     const auto pipeline_wait_start = std::chrono::steady_clock::now();
-    const bool pipeline_ready =
-        REXCVAR_GET(async_pipeline_wait) &&
-        pipeline_cache_->WaitForPipeline(
-            pipeline_handle, uint32_t(std::max(100, REXCVAR_GET(async_pipeline_wait_timeout_ms))));
+    bool pipeline_ready = false;
     if (REXCVAR_GET(async_pipeline_wait)) {
+      REX_FRAME_ZONE(kPipelineWait);
+      pipeline_ready = pipeline_cache_->WaitForPipeline(
+          pipeline_handle, uint32_t(std::max(100, REXCVAR_GET(async_pipeline_wait_timeout_ms))));
       NoteGpuSync(GpuSyncKind::kPipelineWait, pipeline_wait_start);
     }
     if (!pipeline_ready) {
+      active_occlusion_query_.missed_draw = true;
       frame_used_async_placeholder_pipeline_ = true;
       if (probe_effect) light_probe.Dropped();
       CountFrameEvent(g_frame_events.draw_failures);
@@ -4795,20 +4807,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   shared_memory_->BeginVertexFetch(vertex_buffers_in_sync_);
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
   for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
-    uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
-    if (!vfetch_bits_remaining) continue;
-    if (!VertexFetchSlotsOutOfSync(vertex_buffers_in_sync_, i, vfetch_bits_remaining)) {
-      continue;
-    }
-    // Keep the per-bit checks for partial masks, as requests can invalidate buffers.
+    uint32_t remaining = constant_map_vertex.vertex_fetch_bitmap[i];
     uint32_t j;
-    while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
-      vfetch_bits_remaining &= ~(uint32_t(1) << j);
+    while (remaining && NextVertexFetchSlot(vertex_buffers_in_sync_, i, remaining, j)) {
       uint32_t vfetch_index = i * 32 + j;
       uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
-      if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
-        continue;
-      }
       xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
       switch (vfetch_constant.type) {
         case xenos::FetchConstantType::kVertex:
@@ -4936,6 +4939,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // After all commands that may dispatch, copy or insert barriers, submit
   // the barriers (may end the render pass), and (re)enter the render pass
   // before drawing.
+  // Reserve before entering the pass: resetting the next block can close it.
+  // A segment split by the barriers themselves is handled by BeginGuestDrawQuery.
+  auto& visibility = active_occlusion_query_;
+  if (visibility.valid && visibility.state == OcclusionQueryState::kWaitingForDraw &&
+      !visibility.missed_draw && !AcquireOcclusionQueryIndex(visibility.host_index, true)) {
+    visibility.state = OcclusionQueryState::kUnmeasurable;
+  }
   SubmitBarriersAndEnterRenderTargetCacheRenderPass(
       render_target_cache_->last_update_render_pass(),
       render_target_cache_->last_update_framebuffer());
@@ -5791,7 +5801,7 @@ void VulkanCommandProcessor::BeginHostOcclusionQuery(uint32_t index) {
 
 void VulkanCommandProcessor::BeginGuestDrawQuery() {
   auto& query = active_occlusion_query_;
-  if (query.state != OcclusionQueryState::kWaitingForDraw) return;
+  if (query.state != OcclusionQueryState::kWaitingForDraw || query.missed_draw) return;
   if (query.host_index == UINT32_MAX || occlusion_query_block_submission_ != GetCurrentSubmission()) {
     if (!AcquireOcclusionQueryIndex(query.host_index, true)) {
       query.state = OcclusionQueryState::kUnmeasurable;
@@ -5813,6 +5823,10 @@ void VulkanCommandProcessor::OcclusionQueryRenderPassEnding() {
   auto& query = active_occlusion_query_;
   if (!query.valid || query.state != OcclusionQueryState::kInRenderPass) return;
   deferred_command_buffer_->CmdVkEndQuery(occlusion_query_pool_, query.host_index);
+  if (query.missed_draw) {
+    query.state = OcclusionQueryState::kUnmeasurable;
+    return;
+  }
   if (!query.segments) query.segments = std::make_shared<SegmentedOcclusion>();
   query.segments->Issue();
   occlusion_queries_pending_.push_back(
@@ -6169,8 +6183,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     const auto frame_sync_start = std::chrono::steady_clock::now();
     CheckSubmissionFenceAndDeviceLoss(await_submission);
     NoteGpuSync(GpuSyncKind::kFrameSync, frame_sync_start);
+  } else {
+    CheckSubmissionFenceAndDeviceLoss(await_submission);
   }
-  CheckSubmissionFenceAndDeviceLoss(await_submission);
   if (device_lost_ || submission_completed_ < await_submission) {
     return false;
   }

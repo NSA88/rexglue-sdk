@@ -22,6 +22,8 @@
 #include <rex/perf/frame_recorder.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include "../fable2/fable2_draw_hacks.h"
+#include "../vertex_buffer_residency.h"
+#include "queue_fence.h"
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/shader.h>
 #include <rex/graphics/flags.h>
@@ -145,8 +147,10 @@ void D3D12CommandProcessor::InvalidateVertexBufferResidencyRange(uint32_t first_
     return;
   }
   last_vfetch = std::min(last_vfetch, uint32_t(vertex_buffer_states_.size() - 1));
-  for (uint32_t vfetch_index = first_vfetch; vfetch_index <= last_vfetch; ++vfetch_index) {
-    InvalidateVertexBufferResidency(vfetch_index);
+  // A word of bits at a time instead of bit by bit.
+  for (uint32_t word = first_vfetch >> 6; word <= last_vfetch >> 6; ++word) {
+    const uint64_t bits = VertexFetchRangeWordMask(word, first_vfetch, last_vfetch);
+    vertex_buffers_in_sync_[word] &= ~bits;
   }
 }
 
@@ -2682,15 +2686,11 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   shared_memory_->BeginVertexFetch(vertex_buffers_in_sync_);
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
   for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
-    uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
+    uint32_t remaining = constant_map_vertex.vertex_fetch_bitmap[i];
     uint32_t j;
-    while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
-      vfetch_bits_remaining &= ~(uint32_t(1) << j);
+    while (remaining && NextVertexFetchSlot(vertex_buffers_in_sync_, i, remaining, j)) {
       uint32_t vfetch_index = i * 32 + j;
       uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
-      if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
-        continue;
-      }
       xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
       switch (vfetch_constant.type) {
         case xenos::FetchConstantType::kVertex:
@@ -3334,12 +3334,12 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
     if (queue_operations_done_since_submission_signal_) {
       UINT64 fence_value = ++queue_operations_since_submission_fence_last_;
       ID3D12CommandQueue* direct_queue = GetD3D12Provider().GetDirectQueue();
-      if (SUCCEEDED(direct_queue->Signal(queue_operations_since_submission_fence_, fence_value) &&
-                    SUCCEEDED(queue_operations_since_submission_fence_->SetEventOnCompletion(
-                        fence_value, fence_completion_event_)))) {
-        PROFILE_CMD_BUFFER_STALL();
-        REX_FRAME_ZONE(kFenceWait);
-        WaitForSingleObject(fence_completion_event_, INFINITE);
+      if (WaitForQueueOperation(*direct_queue, *queue_operations_since_submission_fence_,
+                                fence_value, fence_completion_event_, [](HANDLE event) {
+                                  PROFILE_CMD_BUFFER_STALL();
+                                  REX_FRAME_ZONE(kFenceWait);
+                                  return WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0;
+                                })) {
         queue_operations_done_since_submission_signal_ = false;
       } else {
         REXGPU_ERROR(
@@ -3499,15 +3499,13 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
     return false;
   }
 
+  // One check covers both the in-flight window and optional full frame sync.
+  uint64_t await_submission =
+      is_opening_frame ? closed_frame_submissions_[frame_current_ % kQueueFrames] : 0;
   if (is_opening_frame && REXCVAR_GET(gpu_sync_at_frame_start) && submission_current_ > 1) {
-    CheckSubmissionFence(submission_current_ - 1);
+    await_submission = std::max(await_submission, submission_current_ - 1);
   }
-
-  // Check the fence - needed for all kinds of submissions (to reclaim transient
-  // resources early) and specifically for frames (not to queue too many), and
-  // await the availability of the current frame.
-  CheckSubmissionFence(is_opening_frame ? closed_frame_submissions_[frame_current_ % kQueueFrames]
-                                        : 0);
+  CheckSubmissionFence(await_submission);
   // TODO(Triang3l): If failed to await (completed submission < awaited frame
   // submission), do something like dropping the draw command that wanted to
   // open the frame.

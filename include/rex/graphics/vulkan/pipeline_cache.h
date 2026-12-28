@@ -31,6 +31,7 @@
 #include <rex/hash.h>
 #include <rex/platform.h>
 #include <rex/thread.h>
+#include <rex/graphics/pipeline_creation_queue.h>
 #include <rex/graphics/primitive_processor.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
@@ -99,13 +100,9 @@ class VulkanPipelineCache {
                                     const PipelineLayoutProvider*& pipeline_layout_out,
                                     bool* is_placeholder_out = nullptr) const;
 
-  // Blocks until the real pipeline for a handle that currently has an async
-  // placeholder has been created (or its creation has failed), creating queued
-  // pipelines on the calling thread in priority order in the meantime. Used
-  // instead of drawing with the placeholder, which discards every pixel, so
-  // objects don't go missing and render-to-texture passes don't leave stale
-  // data. Gives up after timeout_ms. Returns whether the real pipeline is
-  // available.
+  // Create only the pipeline requested by this draw, or wait up to timeout_ms
+  // for its current worker. A synchronous driver compilation cannot be timed
+  // out. Returns whether the real pipeline is available.
   bool WaitForPipeline(void* handle, uint32_t timeout_ms);
 
  private:
@@ -383,8 +380,7 @@ class VulkanPipelineCache {
                              VkShaderModule fragment_shader_override = VK_NULL_HANDLE);
   void CreationThread(size_t thread_index);
   void CreateQueuedPipelinesOnProcessorThread();
-  // Creates one pipeline taken from creation_queue_, keeping the placeholder if
-  // the real pipeline can't be created.
+  // Publish the real handle or retire the placeholder on failure.
   void CreateQueuedPipeline(const PipelineCreationArguments& creation_arguments);
   void ProcessDeferredPipelineDestructions(bool force_all);
 
@@ -494,8 +490,7 @@ class VulkanPipelineCache {
 
   mutable std::mutex creation_request_lock_;
   std::condition_variable creation_request_cond_;
-  std::priority_queue<PipelineCreationArguments, std::vector<PipelineCreationArguments>,
-                      PipelineCreationArgumentsPriorityComparator>
+  PipelineCreationQueue<PipelineCreationArguments, PipelineCreationArgumentsPriorityComparator>
       creation_queue_;
   size_t creation_threads_busy_ = 0;
   bool startup_loading_ = false;

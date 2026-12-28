@@ -50,6 +50,23 @@ class SegmentedOcclusion {
   bool available_ = true;
 };
 
+// Preserve the backend result for the caller. A later successful draw
+// cannot make an incomplete guest query measurable again.
+inline bool RecordOcclusionDrawResult(bool succeeded, bool& missed_draw) {
+  if (!succeeded)
+    missed_draw = true;
+  return succeeded;
+}
+
+// Begin followed by end with no rasterized draws is a valid zero. A draw
+// dropped by the host is different: even a completed segment is incomplete.
+inline std::optional<SegmentedOcclusion::Result> FinishWaitingQuery(
+    uint32_t address, SegmentedOcclusion* segments, bool missed_draw) {
+  if (missed_draw || !segments)
+    return SegmentedOcclusion::Result{address, !missed_draw, 0};
+  return segments->Finish(address);
+}
+
 // Read only issued, consecutive slots covered by a completed submission.
 // A gap may contain a reset slot that will never become available. Don't
 // cross submissions even if their pool indices happen to be consecutive.

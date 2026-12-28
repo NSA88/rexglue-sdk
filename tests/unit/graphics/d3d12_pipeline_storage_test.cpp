@@ -13,6 +13,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "graphics/d3d12/pipeline_storage.h"
+#include "graphics/d3d12/queue_fence.h"
 
 namespace storage = rex::graphics::d3d12::storage;
 
@@ -92,4 +93,60 @@ TEST_CASE("D3D12 shutdown drains unequal queues and retains pipeline bytes",
   CHECK_FALSE(work.flush_pipelines);
   CHECK(work.flush_shaders);
   CHECK(take() == storage::Action::kStop);
+}
+
+TEST_CASE("D3D12 waits only after signal and registration both succeeded",
+          "[graphics][d3d12_fence]") {
+  struct Fence {
+    int32_t result = 0;
+    uint64_t value = 0;
+    int event = 0;
+    int32_t SetEventOnCompletion(uint64_t v, int e) {
+      value = v;
+      event = e;
+      return result;
+    }
+  } fence;
+  struct Queue {
+    int32_t result = 0;
+    uint64_t value = 0;
+    int32_t Signal(Fence*, uint64_t v) {
+      value = v;
+      return result;
+    }
+  } queue;
+  constexpr uint64_t serial = (uint64_t(1) << 34) + 77;
+  int waited = 0;
+  bool wait_success = true;
+  auto submit = [&]() {
+    return rex::graphics::d3d12::WaitForQueueOperation(
+        queue, fence, serial, 12, [&](int e) {
+          waited = e;
+          return wait_success;
+        });
+  };
+  SECTION("S_OK is zero") {
+    CHECK(submit());
+    CHECK(queue.value == serial);
+    CHECK(fence.value == serial);
+    CHECK(fence.event == 12);
+    CHECK(waited == 12);
+  }
+  SECTION("failed signal never registers an event") {
+    queue.result = -1;
+    CHECK_FALSE(submit());
+    CHECK(fence.event == 0);
+    CHECK(waited == 0);
+  }
+  SECTION("failed registration never waits") {
+    fence.result = -1;
+    CHECK_FALSE(submit());
+    CHECK(fence.event == 12);
+    CHECK(waited == 0);
+  }
+  SECTION("a failed host wait leaves the operation pending") {
+    wait_success = false;
+    CHECK_FALSE(submit());
+    CHECK(waited == 12);
+  }
 }

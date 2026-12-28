@@ -3120,11 +3120,15 @@ void PipelineCache::StorageWriteThread() {
     // Never hold the queue lock during file I/O.
     if (work.flush_shaders) {
       assert_not_null(shader_storage_file_);
-      fflush(shader_storage_file_);
+      if (fflush(shader_storage_file_) != 0 || ferror(shader_storage_file_)) {
+        REXGPU_ERROR("D3D12PipelineCache: Failed to write the shader storage file");
+      }
     }
     if (work.flush_pipelines) {
       assert_not_null(pipeline_storage_file_);
-      fflush(pipeline_storage_file_);
+      if (fflush(pipeline_storage_file_) != 0 || ferror(pipeline_storage_file_)) {
+        REXGPU_ERROR("D3D12PipelineCache: Failed to write the pipeline storage file");
+      }
     }
 
     if (const Shader* shader = work.shader) {
@@ -3217,6 +3221,14 @@ bool PipelineCache::PrepareRuntimeDescriptionForQueuedCreation(
   return true;
 }
 
+void PipelineCache::CreateQueuedPipeline(Pipeline* pipeline) {
+  PipelineRuntimeDescription description;
+  auto* state = PrepareRuntimeDescriptionForQueuedCreation(pipeline, description)
+                    ? CreateD3D12Pipeline(description)
+                    : nullptr;
+  pipeline->state.store(state, std::memory_order_release);
+}
+
 void PipelineCache::CreationThread(size_t thread_index) {
   while (true) {
     Pipeline* pipeline_to_create = nullptr;
@@ -3243,22 +3255,18 @@ void PipelineCache::CreationThread(size_t thread_index) {
       // fully created (rather than just started creating).
       pipeline_to_create = creation_queue_.top();
       creation_queue_.pop();
+      creation_queue_.StartWorker(thread_index, pipeline_to_create);
       ++creation_threads_busy_;
     }
 
-    PipelineRuntimeDescription runtime_description;
-    if (!PrepareRuntimeDescriptionForQueuedCreation(pipeline_to_create, runtime_description)) {
-      pipeline_to_create->state.store(nullptr, std::memory_order_release);
-    } else {
-      pipeline_to_create->state.store(CreateD3D12Pipeline(runtime_description),
-                                      std::memory_order_release);
-    }
+    CreateQueuedPipeline(pipeline_to_create);
 
     // Pipeline created - the thread is not busy anymore, safe to set the
     // completion event if needed (at the next iteration, or in some other
     // thread).
     {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
+      creation_queue_.FinishWorker(thread_index);
       --creation_threads_busy_;
     }
   }
@@ -3276,73 +3284,35 @@ void PipelineCache::CreateQueuedPipelinesOnProcessorThread() {
       pipeline_to_create = creation_queue_.top();
       creation_queue_.pop();
     }
-    PipelineRuntimeDescription runtime_description;
-    if (!PrepareRuntimeDescriptionForQueuedCreation(pipeline_to_create, runtime_description)) {
-      pipeline_to_create->state.store(nullptr, std::memory_order_release);
-      continue;
-    }
-    pipeline_to_create->state.store(CreateD3D12Pipeline(runtime_description),
-                                    std::memory_order_release);
+    CreateQueuedPipeline(pipeline_to_create);
   }
 }
 
 bool PipelineCache::WaitForPipeline(void* handle, uint32_t timeout_ms) {
-  const Pipeline* target = reinterpret_cast<const Pipeline*>(handle);
-  if (target->state.load(std::memory_order_acquire) != nullptr) {
-    return true;
-  }
-  if (creation_threads_.empty()) {
+  const auto* target = static_cast<const Pipeline*>(handle);
+  if (!target) {
     return false;
   }
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-
-  // Help creating the queued pipelines (highest priority first) until the needed
-  // one exists, or has been attempted.
-  while (target->state.load(std::memory_order_acquire) == nullptr &&
-         std::chrono::steady_clock::now() < deadline) {
-    Pipeline* pipeline_to_create;
-    {
-      std::lock_guard<std::mutex> lock(creation_request_lock_);
-      if (creation_queue_.empty()) {
-        break;
-      }
-      pipeline_to_create = creation_queue_.top();
-      creation_queue_.pop();
-    }
-    PipelineRuntimeDescription runtime_description;
-    if (!PrepareRuntimeDescriptionForQueuedCreation(pipeline_to_create, runtime_description)) {
-      pipeline_to_create->state.store(nullptr, std::memory_order_release);
-    } else {
-      pipeline_to_create->state.store(CreateD3D12Pipeline(runtime_description),
-                                      std::memory_order_release);
-    }
-    if (pipeline_to_create == target) {
-      break;
-    }
-  }
-  if (target->state.load(std::memory_order_acquire) != nullptr) {
+  if (target->state.load(std::memory_order_acquire)) {
     return true;
   }
+  if (creation_threads_.empty() || !timeout_ms) {
+    return false;
+  }
 
-  // The pipeline may be being created by a background thread - wait for all
-  // threads to finish, the same way as when waiting for all queued pipelines.
-  bool await_creation_completion_event;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  Pipeline* job = nullptr;
   {
-    std::lock_guard<std::mutex> lock(creation_request_lock_);
-    await_creation_completion_event = creation_threads_busy_ != 0;
-    if (await_creation_completion_event) {
-      creation_completion_event_->Reset();
-      creation_completion_set_event_ = true;
+    std::unique_lock<std::mutex> lock(creation_request_lock_);
+    // The target may have completed while acquiring the lock.
+    if (!target->state.load(std::memory_order_acquire) &&
+        std::chrono::steady_clock::now() < deadline &&
+        !creation_queue_.TakeRequested(job, [target](const Pipeline* p) { return p == target; })) {
+      creation_queue_.WaitForWorker(lock, target, deadline);
     }
   }
-  if (await_creation_completion_event) {
-    creation_request_cond_.notify_one();
-    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-        deadline - std::chrono::steady_clock::now());
-    if (remaining.count() < 0) {
-      remaining = std::chrono::milliseconds(0);
-    }
-    rex::thread::Wait(creation_completion_event_.get(), false, remaining);
+  if (job) {
+    CreateQueuedPipeline(job);
   }
   return target->state.load(std::memory_order_acquire) != nullptr;
 }

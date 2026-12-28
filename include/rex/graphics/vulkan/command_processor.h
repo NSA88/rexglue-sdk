@@ -477,6 +477,8 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   void ClearTransientDescriptorPools();
   bool IssueCopy_ReadbackResolvePath();
+  bool IssueDrawInternal(xenos::PrimitiveType prim_type, uint32_t index_count,
+                         IndexBufferInfo* index_buffer_info, bool major_mode_explicit);
   bool IssueDraw_MemexportReadbackFullPath(uint32_t total_size);
   bool IssueDraw_MemexportReadbackFastPath(uint32_t total_size);
 
@@ -945,6 +947,7 @@ class VulkanCommandProcessor : public CommandProcessor {
     std::shared_ptr<SegmentedOcclusion> segments;
     OcclusionQueryState state = OcclusionQueryState::kUnmeasurable;
     bool valid = false;
+    bool missed_draw = false;
   } active_occlusion_query_;
   struct PendingOcclusionQuery {
     uint32_t end_address;
