@@ -140,3 +140,34 @@ TEST_CASE("Hidden, failed and abandoned segments remain distinct", "[completed_q
   REQUIRE(saturated);
   CHECK(saturated->samples == UINT64_MAX);
 }
+
+TEST_CASE("A guest begin and end without a draw reports zero", "[vulkan][occlusion]") {
+  using namespace rex::graphics::vulkan;
+  const auto empty = FinishWaitingQuery(0x1000, nullptr, false);
+  REQUIRE(empty);
+  CHECK(empty->address == 0x1000);
+  CHECK(empty->available);
+  CHECK(empty->samples == 0);
+
+  const auto dropped = FinishWaitingQuery(0x1000, nullptr, true);
+  REQUIRE(dropped);
+  CHECK_FALSE(dropped->available);
+}
+
+TEST_CASE("Dropped draws prevent a late partial occlusion result", "[vulkan][occlusion]") {
+  using namespace rex::graphics::vulkan;
+  SegmentedOcclusion partial;
+  partial.Issue();
+  const auto dropped = FinishWaitingQuery(0x2000, &partial, true);
+  REQUIRE(dropped);
+  CHECK_FALSE(dropped->available);
+  CHECK_FALSE(partial.Complete(true, 0));
+
+  SegmentedOcclusion measured;
+  measured.Issue();
+  CHECK_FALSE(measured.Complete(true, 17));
+  const auto done = FinishWaitingQuery(0x3000, &measured, false);
+  REQUIRE(done);
+  CHECK(done->available);
+  CHECK(done->samples == 17);
+}

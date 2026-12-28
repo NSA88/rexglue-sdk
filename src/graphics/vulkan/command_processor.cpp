@@ -864,6 +864,12 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
   active_occlusion_query_ = {};
   if (query.valid && query.state == OcclusionQueryState::kInRenderPass) {
     deferred_command_buffer_->CmdVkEndQuery(occlusion_query_pool_, query.host_index);
+    if (query.missed_draw) {
+      // A partial count can falsely hide an object. Leave earlier segments
+      // without an end address so they cannot overwrite this fallback.
+      ReportOcclusionResult(sample_count_addr, false, 0);
+      return true;
+    }
     if (query.segments)
       query.segments->Issue();
     occlusion_queries_pending_.push_back(PendingOcclusionQuery{
@@ -873,17 +879,16 @@ bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuff
     CountFrameEvent(g_frame_events.occlusion_measured);
     return true;
   }
-  if (query.valid && query.state == OcclusionQueryState::kWaitingForDraw && query.segments) {
-    // All draws were in earlier passes. Their fences may have signalled
-    // before the guest submitted its end packet.
-    if (auto result = query.segments->Finish(sample_count_addr)) {
+  if (query.valid && query.state == OcclusionQueryState::kWaitingForDraw) {
+    if (auto result = FinishWaitingQuery(sample_count_addr, query.segments.get(),
+                                         query.missed_draw)) {
       ReportOcclusionResult(result->address, result->available, result->samples);
     }
-    CountFrameEvent(g_frame_events.occlusion_measured);
+    if (!query.missed_draw)
+      CountFrameEvent(g_frame_events.occlusion_measured);
     return true;
   }
-  // Nothing was measured (no begin, nothing drawn, or the query couldn't be
-  // kept): report the object as visible.
+  // No matching begin or the query couldn't be kept. Fail open.
   WriteGuestOcclusionResult(sample_count_addr, visible_samples);
   CountFrameEvent(g_frame_events.occlusion_reported_visible);
   return true;
@@ -3935,6 +3940,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   const RegisterFile& regs = *register_file_;
   (void)index_buffer_info;
   auto draw_fail = [&](const char* stage) {
+    active_occlusion_query_.missed_draw = true;
     auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
     REXGPU_ERROR(
         "Vulkan IssueDraw failed at {} "
@@ -4310,6 +4316,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       NoteGpuSync(GpuSyncKind::kPipelineWait, pipeline_wait_start);
     }
     if (!pipeline_ready) {
+      active_occlusion_query_.missed_draw = true;
       frame_used_async_placeholder_pipeline_ = true;
       CountFrameEvent(g_frame_events.draw_failures);
       if (g_frame_dump.active) {

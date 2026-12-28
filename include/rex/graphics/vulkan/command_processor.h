@@ -940,6 +940,7 @@ class VulkanCommandProcessor : public CommandProcessor {
     std::shared_ptr<SegmentedOcclusion> segments;
     OcclusionQueryState state = OcclusionQueryState::kUnmeasurable;
     bool valid = false;
+    bool missed_draw = false;
   } active_occlusion_query_;
   struct PendingOcclusionQuery {
     uint32_t end_address;
