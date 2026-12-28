@@ -3120,11 +3120,15 @@ void PipelineCache::StorageWriteThread() {
     // Never hold the queue lock during file I/O.
     if (work.flush_shaders) {
       assert_not_null(shader_storage_file_);
-      fflush(shader_storage_file_);
+      if (fflush(shader_storage_file_) != 0 || ferror(shader_storage_file_)) {
+        REXGPU_ERROR("D3D12PipelineCache: Failed to write the shader storage file");
+      }
     }
     if (work.flush_pipelines) {
       assert_not_null(pipeline_storage_file_);
-      fflush(pipeline_storage_file_);
+      if (fflush(pipeline_storage_file_) != 0 || ferror(pipeline_storage_file_)) {
+        REXGPU_ERROR("D3D12PipelineCache: Failed to write the pipeline storage file");
+      }
     }
 
     if (const Shader* shader = work.shader) {
