@@ -593,3 +593,32 @@ TEST_CASE("frame recorder events", "[perf][frame_recorder]") {
     CHECK(csv.Number(1, "pipelines") == 0);
   }
 }
+
+TEST_CASE("A wrapped recorder exposes one consistent sequence", "[perf][frame_recorder]") {
+  Fresh fresh(1, 5);
+  CHECK(Summary(1).frames == 0);
+  FrameRecorderCursor cursor{};
+  CHECK(ReadAll(cursor).empty());
+  EndFrames(1);
+  for (uint32_t i = 0; i < 13; ++i) {
+    for (uint32_t call = 0; call <= i; ++call) {
+      REX_FRAME_ZONE(kDraw);
+    }
+    FrameEventCounts events{i, 2 * i, 3 * i, 4 * i};
+    rex_frame_recorder_end_frame_events(&events);
+  }
+  const auto frames = ReadAll(cursor, 4);
+  REQUIRE(frames.size() == 5);
+  CHECK(cursor.dropped == 8);
+  for (uint32_t j = 0; j < frames.size(); ++j) {
+    CHECK(frames[j].index == j + 8);
+    CHECK(frames[j].events.pipelines_created == 4 * (j + 8));
+  }
+  const auto last = Summary(1);
+  REQUIRE(last.frames == 1);
+  CHECK(last.frame_ms_mean == static_cast<float>(frames.back().frame_us / 1000.0));
+  CHECK(last.frame_ms_mean == last.frame_ms_p99);
+  CHECK(last.zone_calls_mean[Index(FrameZone::kDraw)] == 13);
+  CHECK(Summary(4).zone_calls_mean[Index(FrameZone::kDraw)] == 11.5f);
+  CHECK(Summary().zone_calls_mean[Index(FrameZone::kDraw)] == 11);
+}

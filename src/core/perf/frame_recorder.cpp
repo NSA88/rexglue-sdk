@@ -16,6 +16,9 @@
 #endif
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
+#include <type_traits>
 #include <chrono>
 #include <cstdio>
 #include <exception>
@@ -72,12 +75,17 @@ inline uint64_t Ticks() {
 // and they only grow; the frame thread reads them and keeps what it has
 // already counted in `seen_*`. Blocks are never freed: a thread that exits
 // hands its block to the next thread that needs one.
-struct ThreadBlock {
-  std::atomic<uint64_t> ticks[kZones] = {};
-  std::atomic<uint64_t> calls[kZones] = {};
+// Ticks and call counts for a zone are always updated together. Keep the
+// reader's previous sample on separate cache lines from the hot writers.
+struct ZoneTotal {
+  std::atomic<uint64_t> ticks{0};
+  std::atomic<uint64_t> calls{0};
+};
+struct alignas(64) ThreadBlock {
+  ZoneTotal total[kZones];
   std::atomic<bool> in_use{false};
   ThreadBlock* next = nullptr;
-  uint64_t seen_ticks[kZones] = {};
+  alignas(64) uint64_t seen_ticks[kZones] = {};
   uint64_t seen_calls[kZones] = {};
 };
 
@@ -191,19 +199,37 @@ uint32_t SaturateU32(double value) {
   return value >= 4294967295.0 ? 0xFFFFFFFFu : static_cast<uint32_t>(value + 0.5);
 }
 
-// Oldest first. `last_frames` 0 means every row.
+// A contiguous sequence in the ring occupies at most two spans. Callers
+// hold g.mutex and select only rows still retained by this generation.
+void CopyRows(uint64_t begin, size_t count, FrameRow* out) {
+  if (!count) return;
+  static_assert(std::is_trivially_copyable_v<FrameRow>);
+  const size_t offset = static_cast<size_t>(begin % g.rows.size());
+  const size_t first = std::min(count, g.rows.size() - offset);
+  std::memcpy(out, g.rows.data() + offset, first * sizeof(FrameRow));
+  if (first < count)
+    std::memcpy(out + first, g.rows.data(), (count - first) * sizeof(FrameRow));
+}
+
+// Allocate outside the swap lock. Re-evaluate the size if a writer or a
+// reset raced allocation, so the snapshot always describes one instant.
 std::vector<FrameRow> Snapshot(uint32_t last_frames) {
-  std::lock_guard<std::mutex> lock(g.mutex);
-  const uint64_t held = std::min<uint64_t>(g.written, g.rows.size());
-  uint64_t count = held;
-  if (last_frames && last_frames < count)
-    count = last_frames;
   std::vector<FrameRow> out;
-  out.reserve(static_cast<size_t>(count));
-  for (uint64_t i = g.written - count; i < g.written; ++i) {
-    out.push_back(g.rows[static_cast<size_t>(i % g.rows.size())]);
+  std::unique_lock lock(g.mutex);
+  for (;;) {
+    const size_t bound = last_frames ? std::min<size_t>(last_frames, g.rows.size()) : g.rows.size();
+    const size_t count = static_cast<size_t>(std::min<uint64_t>(g.written, bound));
+    if (out.size() >= count) {
+      CopyRows(g.written - count, count, out.data());
+      lock.unlock();
+      out.resize(count);
+      return out;
+    }
+    const size_t requested = out.empty() ? count : bound;
+    lock.unlock();
+    out.resize(requested);
+    lock.lock();
   }
-  return out;
 }
 
 uint32_t MedianFrameUs(const std::vector<FrameRow>& rows) {
@@ -301,9 +327,9 @@ void rex_frame_zone_end(FrameZoneScope* scope) {
     if (!slot.block)
       slot.block = AcquireBlock();
     const uint64_t ticks = scope->accumulated_ticks + (now - scope->start_ticks);
-    std::atomic<uint64_t>& total = slot.block->ticks[scope->zone];
+    std::atomic<uint64_t>& total = slot.block->total[scope->zone].ticks;
     total.store(total.load(std::memory_order_relaxed) + ticks, std::memory_order_relaxed);
-    std::atomic<uint64_t>& calls = slot.block->calls[scope->zone];
+    std::atomic<uint64_t>& calls = slot.block->total[scope->zone].calls;
     calls.store(calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
   }
   slot.current = scope->parent;
@@ -337,8 +363,8 @@ void rex_frame_recorder_end_frame_events(const FrameEventCounts* events) {
   const ThreadBlock* self = t_slot.block;
   for (ThreadBlock* block = g_blocks.load(std::memory_order_acquire); block; block = block->next) {
     for (uint32_t z = 0; z < kZones; ++z) {
-      const uint64_t ticks = block->ticks[z].load(std::memory_order_relaxed);
-      const uint64_t calls = block->calls[z].load(std::memory_order_relaxed);
+      const uint64_t ticks = block->total[z].ticks.load(std::memory_order_relaxed);
+      const uint64_t calls = block->total[z].calls.load(std::memory_order_relaxed);
       const uint64_t new_ticks = ticks - block->seen_ticks[z];
       zone_ticks[z] += new_ticks;
       zone_calls[z] += calls - block->seen_calls[z];
@@ -404,9 +430,7 @@ uint32_t rex_frame_recorder_read(FrameRecorderCursor* cursor, FrameRecord* out,
     cursor->next = oldest;
   }
   const uint64_t count = std::min<uint64_t>(g.written - cursor->next, max_frames);
-  for (uint64_t i = 0; i < count; ++i) {
-    out[i] = g.rows[static_cast<size_t>((cursor->next + i) % g.rows.size())];
-  }
+  CopyRows(cursor->next, static_cast<size_t>(count), out);
   cursor->next += count;
   return static_cast<uint32_t>(count);
 }
@@ -450,6 +474,25 @@ uint32_t rex_frame_recorder_summary(uint32_t last_frames, FrameSummary* out) {
   if (!out)
     return 0;
   *out = FrameSummary{};
+  // The GPU hitch logger asks for one frame on every swap. No heap
+  // allocation or percentile sort is needed for a single observation.
+  if (last_frames == 1) {
+    FrameRow row;
+    {
+      std::lock_guard lock(g.mutex);
+      if (!g.written) return 0;
+      row = g.rows[static_cast<size_t>((g.written - 1) % g.rows.size())];
+    }
+    out->frames = 1;
+    out->frame_ms_mean = out->frame_ms_p50 = out->frame_ms_p95 =
+        out->frame_ms_p99 = out->frame_ms_max = static_cast<float>(row.frame_us / 1000.0);
+    out->other_ms_mean = static_cast<float>(OtherUs(row) / 1000.0);
+    for (uint32_t z = 0; z < kZones; ++z) {
+      out->zone_ms_mean[z] = static_cast<float>(row.zone_us[z] / 1000.0);
+      out->zone_calls_mean[z] = static_cast<float>(row.zone_calls[z]);
+    }
+    return 1;
+  }
   const std::vector<FrameRow> rows = Snapshot(last_frames);
   if (rows.empty())
     return 0;
