@@ -3935,12 +3935,21 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     VulkanCommandProcessor& command_processor;
     ~PublishOnReturn() { command_processor.PublishSubmitJob(); }
   } publish_on_return{*this};
+  // Every failed draw invalidates a partial count, including direct returns
+  // from vertex fetch validation and shared memory requests.
+  const bool succeeded =
+      IssueDrawInternal(prim_type, index_count, index_buffer_info, major_mode_explicit);
+  return RecordOcclusionDrawResult(succeeded, active_occlusion_query_.missed_draw);
+}
+
+bool VulkanCommandProcessor::IssueDrawInternal(xenos::PrimitiveType prim_type, uint32_t index_count,
+                                               IndexBufferInfo* index_buffer_info,
+                                               bool major_mode_explicit) {
   SetGpuTimeCategory(kGpuTimeDraw);
 
   const RegisterFile& regs = *register_file_;
   (void)index_buffer_info;
   auto draw_fail = [&](const char* stage) {
-    active_occlusion_query_.missed_draw = true;
     auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
     REXGPU_ERROR(
         "Vulkan IssueDraw failed at {} "
@@ -4316,6 +4325,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       NoteGpuSync(GpuSyncKind::kPipelineWait, pipeline_wait_start);
     }
     if (!pipeline_ready) {
+      // A skipped asynchronous pipeline is handled (returns true), but
+      // still contributes no samples to the guest query.
       active_occlusion_query_.missed_draw = true;
       frame_used_async_placeholder_pipeline_ = true;
       CountFrameEvent(g_frame_events.draw_failures);

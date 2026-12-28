@@ -304,6 +304,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool IssueCopy() override;
 
  private:
+  bool IssueDrawInternal(xenos::PrimitiveType prim_type, uint32_t index_count,
+                         IndexBufferInfo* index_buffer_info, bool major_mode_explicit);
+
   struct CommandBuffer {
     VkCommandPool pool;
     VkCommandBuffer buffer;

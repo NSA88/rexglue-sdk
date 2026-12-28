@@ -171,3 +171,37 @@ TEST_CASE("Dropped draws prevent a late partial occlusion result", "[vulkan][occ
   CHECK(done->available);
   CHECK(done->samples == 17);
 }
+
+TEST_CASE("A failed draw alone cannot produce a zero-sample occlusion result",
+          "[vulkan][occlusion]") {
+  using namespace rex::graphics::vulkan;
+  bool missed = false;
+  CHECK_FALSE(RecordOcclusionDrawResult(false, missed));
+  const auto failed = FinishWaitingQuery(0x4000, nullptr, missed);
+  REQUIRE(failed);
+  CHECK_FALSE(failed->available);
+
+  // The next query starts clean. A successful no-op is still a valid zero.
+  missed = false;
+  CHECK(RecordOcclusionDrawResult(true, missed));
+  const auto empty = FinishWaitingQuery(0x4010, nullptr, missed);
+  REQUIRE(empty);
+  CHECK(empty->available);
+  CHECK(empty->samples == 0);
+}
+
+TEST_CASE("Successful draws cannot repair a partial query after a failure", "[vulkan][occlusion]") {
+  using namespace rex::graphics::vulkan;
+  SegmentedOcclusion partial;
+  bool missed = false;
+  CHECK(RecordOcclusionDrawResult(true, missed));
+  partial.Issue();
+  CHECK_FALSE(RecordOcclusionDrawResult(false, missed));
+  CHECK(RecordOcclusionDrawResult(true, missed));
+  partial.Issue();
+  CHECK_FALSE(partial.Complete(true, 23));
+  const auto result = FinishWaitingQuery(0x5000, &partial, missed);
+  REQUIRE(result);
+  CHECK_FALSE(result->available);
+  CHECK_FALSE(partial.Complete(true, 0));
+}
