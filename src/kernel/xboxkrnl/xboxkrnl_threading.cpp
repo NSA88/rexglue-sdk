@@ -18,7 +18,7 @@
 #include <memory>
 #include <vector>
 
-#include "system/wait_storage.h"
+#include "../../system/wait_storage.h"
 #include <rex/chrono/clock.h>
 #include <rex/dbg.h>
 #include <rex/kernel/xboxkrnl/load_profile.h>
