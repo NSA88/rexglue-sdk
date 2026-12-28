@@ -1427,6 +1427,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
   swapchain_extent.width = 0;
   swapchain_extent.height = 0;
   // The old swapchain must be destroyed externally.
+  acquire_retry_requested = false;
   VkSwapchainKHR old_swapchain = swapchain;
   swapchain = nullptr;
   return old_swapchain;
@@ -1632,6 +1633,9 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
     paint_trace.Finish(0, uint32_t(acquire_result));
   }
 #endif
+  if (rex::ui::vulkan::wsi::RetryUIAcquire(acquire_result, execute_ui_drawers,
+                                            paint_context_.acquire_retry_requested))
+    RequestUIPaintFromUIThread();
   switch (acquire_result) {
     case VK_TIMEOUT:
     case VK_NOT_READY:

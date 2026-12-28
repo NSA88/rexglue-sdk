@@ -17,6 +17,16 @@
 
 namespace rex::ui::vulkan::wsi {
 
+// An overlay may be the only paint producer. A timed-out acquire runs no
+// drawers, so arrange one retry, never a self-sustaining paint loop.
+inline bool RetryUIAcquire(VkResult result, bool draw_ui, bool& requested) {
+  if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) requested = false;
+  if (!draw_ui || requested || (result != VK_TIMEOUT && result != VK_NOT_READY))
+    return false;
+  requested = true;
+  return true;
+}
+
 // VK_INCOMPLETE reports how many entries were written, not the new capacity
 // required. Requery the count, but don't block the UI indefinitely if the
 // surface keeps changing. Never expose a partially populated list.

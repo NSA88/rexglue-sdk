@@ -132,3 +132,15 @@ TEST_CASE("Vulkan keeps suboptimal acquisition and present errors", "[graphics][
     CHECK(wsi::PresentationResult(VK_SUBOPTIMAL_KHR, error) == error);
   }
 }
+
+TEST_CASE("Vulkan UI acquire retries are bounded until a usable image", "[vulkan]") {
+  bool requested = false;
+  CHECK_FALSE(wsi::RetryUIAcquire(VK_TIMEOUT, false, requested));
+  CHECK_FALSE(wsi::RetryUIAcquire(VK_ERROR_OUT_OF_DATE_KHR, true, requested));
+  CHECK(wsi::RetryUIAcquire(VK_NOT_READY, true, requested));
+  CHECK_FALSE(wsi::RetryUIAcquire(VK_TIMEOUT, true, requested));
+  CHECK_FALSE(wsi::RetryUIAcquire(VK_SUCCESS, false, requested));
+  CHECK(wsi::RetryUIAcquire(VK_TIMEOUT, true, requested));
+  CHECK_FALSE(wsi::RetryUIAcquire(VK_SUBOPTIMAL_KHR, true, requested));
+  CHECK(wsi::RetryUIAcquire(VK_NOT_READY, true, requested));
+}
