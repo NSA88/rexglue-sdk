@@ -222,10 +222,7 @@ void XmaContext::ResetDecoderState() {
   }
   if (av_packet_)
     av_packet_unref(av_packet_);
-  raw_frame_.fill(0);
-  decoded_frame_.fill(0);
-  carry_frame_.fill(0);
-  carry_valid_ = false;
+  pcm_.Reset();
   pending_output_limit_ = 0;
   pending_start_skip_ = 0;
   current_frame_remaining_subframes_ = 0;
@@ -435,13 +432,15 @@ void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* 
     return;
   }
 
-  const uint32_t total = (kBytesPerFrameChannel / kOutputBytesPerBlock) << data->is_stereo;
+  // The guest may update the layout between two partial reads. The
+  // already decoded frame still has its original number of channels.
+  const uint32_t total = pcm_.size_bytes() / kOutputBytesPerBlock;
   const auto plan =
       xma::PlanDrain(total, current_frame_remaining_subframes_, loop_frame_output_limit_,
                      data->subframe_decode_count, remaining_subframe_blocks_in_output_buffer_,
                      data->output_buffer_padding);
   if (plan.count) {
-    output_rb->Write(raw_frame_.data() + plan.first * kOutputBytesPerBlock,
+    output_rb->Write(pcm_.data() + plan.first * kOutputBytesPerBlock,
                      plan.count * kOutputBytesPerBlock);
     flow::Count(flow::blocks, plan.count);
   }
@@ -642,10 +641,9 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   }
   std::memset(dst + packet_bytes, 0, AV_INPUT_BUFFER_PADDING_SIZE);
   const uint32_t bits_to_copy = std::min(remaining, length);
-  decoded_frame_.fill(0);
   const int prepared = PrepareDecoder(data->sample_rate, bool(data->is_stereo));
   if (prepared != 0)
-    carry_valid_ = false;
+    pcm_.Reset();
   if (prepared < 0) {
     data->error_status = 4;
     return;
@@ -657,14 +655,13 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
   if (decoded) {
     flow::Count(flow::frames);
-    ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
-                 decoded_frame_.data());
-
-    // Realign the decoder's output onto the bitstream's sample numbering: the
-    // samples of the frame just decoded run from kDecoderStartPadding into this
-    // block and finish in the head of the next one.
-    const size_t pad_bytes = kDecoderStartPadding * kBytesPerSample << data->is_stereo;
-    const size_t carry_bytes = (kBytesPerFrameChannel << data->is_stereo) - pad_bytes;
+    const auto* left = reinterpret_cast<const float*>(av_frame_->data[0]);
+    const auto* right = data->is_stereo ? reinterpret_cast<const float*>(av_frame_->data[1])
+                                        : nullptr;
+    const bool ready = pcm_.Append(data->is_stereo, [&](uint32_t first, uint32_t count,
+                                                      int16_t* output) {
+      ConvertRange(left + first, right ? right + first : nullptr, count, output);
+    });
 
     // Loop end: limit output to subframes 0..loop_subframe_end.
     const uint8_t decoded_output_limit =
@@ -678,24 +675,19 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
                                  : 0;
     loop_start_skip_pending_ = false;
 
-    if (carry_valid_) {
-      std::memcpy(raw_frame_.data(), carry_frame_.data(), carry_bytes);
-      std::memcpy(raw_frame_.data() + carry_bytes, decoded_frame_.data(), pad_bytes);
-
-      current_frame_remaining_subframes_ = 4 << data->is_stereo;
+    if (ready) {
+      current_frame_remaining_subframes_ = pcm_.size_bytes() / kOutputBytesPerBlock;
       loop_frame_output_limit_ = pending_output_limit_;
       current_frame_remaining_subframes_ -=
           std::min(pending_start_skip_, current_frame_remaining_subframes_);
     }
 
-    std::memcpy(carry_frame_.data(), decoded_frame_.data() + pad_bytes, carry_bytes);
-    carry_valid_ = true;
     pending_output_limit_ = decoded_output_limit;
     pending_start_skip_ = decoded_start_skip;
   } else {
     // A dropped frame breaks the carry's adjacency; re-prime rather than splice
     // two blocks that are not neighbors.
-    carry_valid_ = false;
+    pcm_.Reset();
   }
 
   // Compute where to go next.
@@ -733,32 +725,29 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   data->input_buffer_read_offset = next_input_offset;
 }
 
-void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
-                              uint8_t* output_buffer) {
+void XmaContext::ConvertRange(const float* left, const float* right, uint32_t count,
+                              int16_t* out) {
   // Loop through every sample, convert and drop it into the output array.
   // If more than one channel, we need to interleave the samples from each
   // channel next to each other. Always saturate because FFmpeg output is
   // not limited to [-1, 1] (for example 1.095 as seen in 5454082B).
   constexpr float scale = (1 << 15) - 1;
-  auto out = reinterpret_cast<int16_t*>(output_buffer);
 
   // For testing of vectorized versions, stereo audio is common in 4D5307E6,
   // since the first menu frame; the intro cutscene also has more than 2
   // channels.
 #if REX_ARCH_AMD64 && defined(__AVX2__)
-  static_assert(kSamplesPerFrame % 16 == 0);
-  const auto* left = reinterpret_cast<const float*>(samples[0]);
+  static_assert(kSamplesPerFrame % 16 == 0 && kDecoderStartPadding % 16 == 0);
   const __m256 factor = _mm256_set1_ps(scale);
   // Preserve the SSE conversion order, current rounding mode and saturation.
   const auto convert8 = [factor](const float* input) {
     return _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(input), factor));
   };
-  if (is_two_channel) {
-    const auto* right = reinterpret_cast<const float*>(samples[1]);
+  if (right) {
     // Lane-local packing yields L0..3,R0..3 | L4..7,R4..7.
     const __m256i mask = _mm256_broadcastsi128_si256(
         _mm_setr_epi8(1, 0, 9, 8, 3, 2, 11, 10, 5, 4, 13, 12, 7, 6, 15, 14));
-    for (uint32_t i = 0; i < kSamplesPerFrame; i += 8) {
+    for (uint32_t i = 0; i < count; i += 8) {
       const auto packed = _mm256_packs_epi32(convert8(left + i), convert8(right + i));
       _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 2 * i),
                           _mm256_shuffle_epi8(packed, mask));
@@ -766,7 +755,7 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
   } else {
     const __m256i mask = _mm256_broadcastsi128_si256(
         _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14));
-    for (uint32_t i = 0; i < kSamplesPerFrame; i += 16) {
+    for (uint32_t i = 0; i < count; i += 16) {
       const auto packed = _mm256_packs_epi32(convert8(left + i), convert8(left + i + 8));
       // Restore consecutive four-sample groups after lane-local packing.
       const auto ordered = _mm256_permute4x64_epi64(packed, _MM_SHUFFLE(3, 1, 2, 0));
@@ -775,16 +764,14 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
     }
   }
 #elif REX_ARCH_AMD64
-  static_assert(kSamplesPerFrame % 8 == 0);
-  const auto in_channel_0 = reinterpret_cast<const float*>(samples[0]);
+  static_assert(kSamplesPerFrame % 8 == 0 && kDecoderStartPadding % 8 == 0);
   const __m128 scale_mm = _mm_set1_ps(scale);
-  if (is_two_channel) {
-    const auto in_channel_1 = reinterpret_cast<const float*>(samples[1]);
+  if (right) {
     const __m128i shufmask = _mm_set_epi8(14, 15, 6, 7, 12, 13, 4, 5, 10, 11, 2, 3, 8, 9, 0, 1);
-    for (uint32_t i = 0; i < kSamplesPerFrame; i += 4) {
+    for (uint32_t i = 0; i < count; i += 4) {
       // Load 8 samples, 4 for each channel.
-      __m128 in_mm0 = _mm_loadu_ps(&in_channel_0[i]);
-      __m128 in_mm1 = _mm_loadu_ps(&in_channel_1[i]);
+      __m128 in_mm0 = _mm_loadu_ps(&left[i]);
+      __m128 in_mm1 = _mm_loadu_ps(&right[i]);
       // Rescale.
       in_mm0 = _mm_mul_ps(in_mm0, scale_mm);
       in_mm1 = _mm_mul_ps(in_mm1, scale_mm);
@@ -800,11 +787,11 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
     }
   } else {
     const __m128i shufmask = _mm_set_epi8(14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1);
-    for (uint32_t i = 0; i < kSamplesPerFrame; i += 8) {
-      // Load 8 samples, as [in_channel_0 + i * 4] and
-      // [in_channel_0 + i * 4 + 16] movups.
-      __m128 in_mm0 = _mm_loadu_ps(&in_channel_0[i]);
-      __m128 in_mm1 = _mm_loadu_ps(&in_channel_0[i + 4]);
+    for (uint32_t i = 0; i < count; i += 8) {
+      // Load 8 samples, as [left + i * 4] and
+      // [left + i * 4 + 16] movups.
+      __m128 in_mm0 = _mm_loadu_ps(&left[i]);
+      __m128 in_mm1 = _mm_loadu_ps(&left[i + 4]);
       // Rescale.
       in_mm0 = _mm_mul_ps(in_mm0, scale_mm);
       in_mm1 = _mm_mul_ps(in_mm1, scale_mm);
@@ -821,10 +808,10 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
   }
 #else
   uint32_t o = 0;
-  for (uint32_t i = 0; i < kSamplesPerFrame; i++) {
-    for (uint32_t j = 0; j <= uint32_t(is_two_channel); j++) {
+  for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t j = 0; j < (right ? 2u : 1u); j++) {
       // Select the appropriate array based on the current channel.
-      auto in = reinterpret_cast<const float*>(samples[j]);
+      const auto* in = j ? right : left;
 
       // Raw samples sometimes aren't within [-1, 1]
       float scaled_sample = rex::clamp_float(in[i], -1.0f, 1.0f) * scale;

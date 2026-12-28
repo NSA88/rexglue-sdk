@@ -27,11 +27,13 @@ TEST_CASE("Sparse GPU watch ranges preserve every guest protection boundary", "[
     // Reference the previous page-at-a-time algorithm, including its
     // precise 16-page limit on bridging writable holes.
     Runs expected, actual;
-    bool all = true;
+    uint32_t first_unwatched = UINT32_MAX;
+    bool any = false;
     uint32_t start = UINT32_MAX, end = 0;
     for (uint32_t i = first; i <= last; ++i) {
       const bool watched = (bits[i >> 6] >> (i & 63)) & 1;
-      all &= watched;
+      any |= watched;
+      if (!watched && first_unwatched == UINT32_MAX) first_unwatched = i;
       if (watched && writable[i]) {
         if (start == UINT32_MAX) start = i;
         end = i;
@@ -42,7 +44,8 @@ TEST_CASE("Sparse GPU watch ranges preserve every guest protection boundary", "[
     }
     if (start != UINT32_MAX) expected.emplace_back(start, end);
     auto block = [&](uint32_t i) { return bits.at(i); };
-    REQUIRE(wd::AllWatched(first, last, block) == all);
+    REQUIRE(wd::FirstUnwatched(first, last, block) == first_unwatched);
+    REQUIRE(wd::AnyWatched(first, last, block) == any);
     wd::UnprotectRuns(first, last, block, [&](uint32_t i) { return writable.at(i); },
                       [&](uint32_t a, uint32_t b) { actual.emplace_back(a, b); });
     REQUIRE(actual == expected);
@@ -65,5 +68,20 @@ TEST_CASE("Streaming aliases clip 64-bit blocks and skip large unwatched gaps", 
     CHECK(result.size() == (gap == 16 ? 1 : 2));
     CHECK(checks == (gap == 16 ? 18 : 2));
   }
+}
+
+TEST_CASE("Overlapping watches resume at the first changed page", "[memory][watch]") {
+  std::array<uint64_t, 16> bits;
+  bits.fill(UINT64_MAX);
+  bits.front() &= ~uint64_t{1};
+  bits.back() &= ~(uint64_t{1} << 62);
+  unsigned reads = 0;
+  auto block = [&](uint32_t i) { ++reads; return bits.at(i); };
+  CHECK(wd::FirstUnwatched(1, 1023, block) == 1022);
+  CHECK(reads == 16);
+  CHECK(wd::FirstUnwatched(1, 1021, block) == UINT32_MAX);
+  CHECK(wd::FirstUnwatched(0, 0, block) == 0);
+  CHECK_FALSE(wd::AnyWatched(1022, 1022, block));
+  CHECK(wd::AnyWatched(1022, 1023, block));
 }
 }  // namespace

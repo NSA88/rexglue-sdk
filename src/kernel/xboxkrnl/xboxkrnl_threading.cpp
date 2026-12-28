@@ -18,7 +18,7 @@
 #include <memory>
 #include <vector>
 
-#include "system/wait_storage.h"
+#include "../../system/wait_storage.h"
 #include "../../scene_trace.h"
 #include <rex/chrono/clock.h>
 #include <rex/dbg.h>
@@ -979,7 +979,7 @@ u32 NtWaitForSingleObjectEx_entry(u32 object_handle, u32 wait_mode, u32 alertabl
 u32 KeWaitForMultipleObjects_entry(u32 count, mapped_u32 objects_ptr, u32 wait_type,
                                    u32 wait_reason, u32 processor_mode, u32 alertable,
                                    mapped_u64 timeout_ptr, mapped_void wait_block_array_ptr) {
-  if (!objects_ptr || !count || count > rex::system::wait_detail::kMaxWaitObjects || wait_type > 1) {
+  if (!objects_ptr || !rex::system::wait_detail::ValidWaitSet(count, wait_type)) {
     return X_STATUS_INVALID_PARAMETER;
   }
   auto* state = REX_KERNEL_STATE();
@@ -1007,13 +1007,14 @@ u32 KeWaitForMultipleObjects_entry(u32 count, mapped_u32 objects_ptr, u32 wait_t
 uint32_t xeNtWaitForMultipleObjectsEx(uint32_t count, rex::be<uint32_t>* handles,
                                       uint32_t wait_type, uint32_t wait_mode, uint32_t alertable,
                                       uint64_t* timeout_ptr) {
-  if (!handles || !count || count > rex::system::wait_detail::kMaxWaitObjects || wait_type > 1) {
+  if (!handles || !rex::system::wait_detail::ValidWaitSet(count, wait_type)) {
     return X_STATUS_INVALID_PARAMETER;
   }
 
+  auto* table = REX_KERNEL_OBJECTS();
   rex::system::wait_detail::WaitObjects<XObject, object_ref<XObject>> objects(count);
   if (!objects.Resolve([&](uint32_t n) {
-        return REX_KERNEL_OBJECTS()->LookupObject<XObject>(uint32_t(handles[n]));
+        return table->LookupObject<XObject>(uint32_t(handles[n]));
       })) {
     return X_STATUS_INVALID_PARAMETER;
   }
@@ -1027,8 +1028,12 @@ uint32_t xeNtWaitForMultipleObjectsEx(uint32_t count, rex::be<uint32_t>* handles
 
 u32 NtWaitForMultipleObjectsEx_entry(u32 count, mapped_u32 handles, u32 wait_type, u32 wait_mode,
                                      u32 alertable, mapped_u64 timeout_ptr) {
-  ProfileWaitScope profile_wait(load_profile::kWaitNtMultiple,
-                                count ? uint32_t(handles[0]) : 0u, count);
+  // Validate before the diagnostic scope touches the first guest handle
+  // or translates the optional timeout, even with profiling turned off.
+  if (!handles || !rex::system::wait_detail::ValidWaitSet(count, wait_type)) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  ProfileWaitScope profile_wait(load_profile::kWaitNtMultiple, uint32_t(handles[0]), count);
   uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
   return xeNtWaitForMultipleObjectsEx(count, handles, wait_type, wait_mode, alertable,
                                       timeout_ptr ? &timeout : nullptr);

@@ -179,3 +179,48 @@ TEST_CASE("Stereo peaks stay bounded and ordered with stable balance", "[audio]"
 }
 
 }  // namespace rex::audio
+
+TEST_CASE("XMA direct PCM output reproduces adjacent 512-sample frames", "[audio]") {
+  using Frames = rex::audio::xma::PcmAssembler<512, 192>;
+  Frames pcm;
+  CHECK(pcm.size_bytes() == 0);
+  unsigned previous_channels = 0;
+  for (unsigned frame = 0; frame < 100; ++frame) {
+    if (frame % 11 == 3) {
+      pcm.Reset();
+      previous_channels = 0;
+      CHECK(pcm.size_bytes() == 0);
+    }
+    const unsigned channels = (frame / 7) % 2 + 1;
+    auto sample = [](unsigned f, unsigned i, unsigned channel) {
+      return int16_t(((f * 512 + i) * 2 + channel) % 32767);
+    };
+    unsigned writes = 0;
+    const bool ready = pcm.Append(channels == 2, [&](uint32_t start, uint32_t count, int16_t* out) {
+      REQUIRE(start + count <= 512);
+      writes += count;
+      for (uint32_t i = 0; i < count; ++i) {
+        for (unsigned c = 0; c < channels; ++c) {
+          *out++ = sample(frame, start + i, c);
+        }
+      }
+    });
+    REQUIRE(ready == (channels == previous_channels));
+    REQUIRE(writes == (ready ? 512 : 320));
+    REQUIRE(pcm.size_bytes() == (ready ? 1024 * channels : 0));
+    if (ready) {
+      std::array<int16_t, 1024> expected{};
+      for (unsigned i = 0; i < 512; ++i) {
+        for (unsigned c = 0; c < channels; ++c) {
+          expected[i * channels + c] = i < 320 ? sample(frame - 1, i + 192, c)
+                                                : sample(frame, i - 320, c);
+        }
+      }
+      // The decoder may be called repeatedly to consume one block at a time.
+      for (uint32_t off = 0; off < pcm.size_bytes(); off += 256) {
+        CHECK(std::memcmp(pcm.data() + off, expected.data() + off / 2, 256) == 0);
+      }
+    }
+    previous_channels = channels;
+  }
+}
