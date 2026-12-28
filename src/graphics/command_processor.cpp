@@ -9,6 +9,8 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include "gamma_update.h"
+
 #include <algorithm>
 #if defined(_WIN32) && defined(_M_X64)
 #include <immintrin.h>
@@ -862,22 +864,13 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
         // enable mask is blue, green, red.
         bool write_gamma_ramp_component = (regs[XE_GPU_REG_DC_LUT_WRITE_EN_MASK] &
                                            (UINT32_C(1) << (2 - gamma_ramp_rw_component_))) != 0;
+        bool changed = false;
         if (write_gamma_ramp_component) {
           reg::DC_LUT_30_COLOR& gamma_ramp_entry =
               gamma_ramp_256_entry_table_[gamma_ramp_rw_index.rw_index];
-          // Bits 0:5 are hardwired to zero.
-          uint32_t gamma_ramp_seq_color = regs.Get<reg::DC_LUT_SEQ_COLOR>().seq_color >> 6;
-          switch (gamma_ramp_rw_component_) {
-            case 0:
-              gamma_ramp_entry.color_10_red = gamma_ramp_seq_color;
-              break;
-            case 1:
-              gamma_ramp_entry.color_10_green = gamma_ramp_seq_color;
-              break;
-            case 2:
-              gamma_ramp_entry.color_10_blue = gamma_ramp_seq_color;
-              break;
-          }
+          changed = gamma_update::Sequential(gamma_ramp_entry.value,
+                                             regs.Get<reg::DC_LUT_SEQ_COLOR>().seq_color,
+                                             gamma_ramp_rw_component_);
         }
         if (++gamma_ramp_rw_component_ >= 3) {
           gamma_ramp_rw_component_ = 0;
@@ -886,7 +879,7 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
           WriteRegister(XE_GPU_REG_DC_LUT_RW_INDEX,
                         rex::memory::Reinterpret<uint32_t>(new_gamma_ramp_rw_index));
         }
-        if (write_gamma_ramp_component) {
+        if (changed) {
           OnGammaRamp256EntryTableValueWritten();
         }
       } break;
@@ -901,13 +894,12 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
         // DC_LUT_SEQ_COLOR is, but the write enable mask is blue, green, red.
         bool write_gamma_ramp_component = (regs[XE_GPU_REG_DC_LUT_WRITE_EN_MASK] &
                                            (UINT32_C(1) << (2 - gamma_ramp_rw_component_))) != 0;
+        bool changed = false;
         if (write_gamma_ramp_component) {
           reg::DC_LUT_PWL_DATA& gamma_ramp_entry =
               gamma_ramp_pwl_rgb_[gamma_ramp_rw_index_pwl][gamma_ramp_rw_component_];
-          auto gamma_ramp_value = regs.Get<reg::DC_LUT_PWL_DATA>();
-          // Bits 0:5 are hardwired to zero.
-          gamma_ramp_entry.base = gamma_ramp_value.base & ~UINT32_C(0x3F);
-          gamma_ramp_entry.delta = gamma_ramp_value.delta & ~UINT32_C(0x3F);
+          changed = gamma_update::Piecewise(gamma_ramp_entry.value,
+                                            regs.Get<reg::DC_LUT_PWL_DATA>().value);
         }
         if (++gamma_ramp_rw_component_ >= 3) {
           gamma_ramp_rw_component_ = 0;
@@ -921,7 +913,7 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
           WriteRegister(XE_GPU_REG_DC_LUT_RW_INDEX,
                         rex::memory::Reinterpret<uint32_t>(new_gamma_ramp_rw_index));
         }
-        if (write_gamma_ramp_component) {
+        if (changed) {
           OnGammaRampPWLValueWritten();
         }
       } break;
@@ -931,19 +923,13 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
         assert_zero(regs[XE_GPU_REG_DC_LUT_RW_MODE] & 0b1);
         auto gamma_ramp_rw_index = regs.Get<reg::DC_LUT_RW_INDEX>();
         uint32_t gamma_ramp_write_enable_mask = regs[XE_GPU_REG_DC_LUT_WRITE_EN_MASK] & 0b111;
+        bool changed = false;
         if (gamma_ramp_write_enable_mask) {
           reg::DC_LUT_30_COLOR& gamma_ramp_entry =
               gamma_ramp_256_entry_table_[gamma_ramp_rw_index.rw_index];
-          auto gamma_ramp_value = regs.Get<reg::DC_LUT_30_COLOR>();
-          if (gamma_ramp_write_enable_mask & 0b001) {
-            gamma_ramp_entry.color_10_blue = gamma_ramp_value.color_10_blue;
-          }
-          if (gamma_ramp_write_enable_mask & 0b010) {
-            gamma_ramp_entry.color_10_green = gamma_ramp_value.color_10_green;
-          }
-          if (gamma_ramp_write_enable_mask & 0b100) {
-            gamma_ramp_entry.color_10_red = gamma_ramp_value.color_10_red;
-          }
+          changed = gamma_update::Color(gamma_ramp_entry.value,
+                                        regs.Get<reg::DC_LUT_30_COLOR>().value,
+                                        gamma_ramp_write_enable_mask);
         }
         // TODO(Triang3l): Should this reset the component write index? If this
         // increase is assumed to behave like a full DC_LUT_RW_INDEX write, it
@@ -954,7 +940,7 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
         ++new_gamma_ramp_rw_index.rw_index;
         WriteRegister(XE_GPU_REG_DC_LUT_RW_INDEX,
                       rex::memory::Reinterpret<uint32_t>(new_gamma_ramp_rw_index));
-        if (gamma_ramp_write_enable_mask) {
+        if (changed) {
           OnGammaRamp256EntryTableValueWritten();
         }
       } break;

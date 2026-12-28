@@ -23,6 +23,7 @@ add_executable(unit_tests
     graphics/completed_queries_test.cpp
     graphics/command_idle_test.cpp
     graphics/command_stream_test.cpp
+    graphics/frame_work_test.cpp
     graphics/pipeline_completion_test.cpp
     graphics/shader_constant_overrides_test.cpp
     graphics/vertex_fetch_validity_test.cpp

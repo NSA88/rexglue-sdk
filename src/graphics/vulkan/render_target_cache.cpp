@@ -9,6 +9,8 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include "../edram_dump.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -7038,10 +7040,38 @@ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
   spv::Id source_pitch_tiles =
       builder.createTriOp(spv::OpBitFieldUExtract, type_uint, pitches_constant,
                           const_edram_pitch_tiles_bits, const_edram_pitch_tiles_bits);
-  spv::Id source_tile_index_y =
+  // The host encodes a reciprocal once per pitch. The fallback decision
+  // depends only on push constants and is uniform across the whole dispatch.
+  const spv::Id shift = builder.createBinOp(
+      spv::OpShiftRightLogical, type_uint, offsets_constant,
+      builder.makeUintConstant(edram_dump::kShiftOffset));
+  const spv::Id use_reciprocal =
+      builder.createBinOp(spv::OpINotEqual, builder.makeBoolType(), shift, const_uint_0);
+  spv::Block& fast = builder.makeNewBlock();
+  spv::Block& fallback = builder.makeNewBlock();
+  spv::Block& merge = builder.makeNewBlock();
+  builder.createSelectionMerge(&merge, spv::SelectionControlDontFlattenMask);
+  builder.createConditionalBranch(use_reciprocal, &fast, &fallback);
+  builder.setBuildPoint(&fast);
+  const spv::Id multiplier = builder.createBinOp(
+      spv::OpIAdd, type_uint,
+      builder.createBinOp(spv::OpShiftRightLogical, type_uint, pitches_constant,
+                          builder.makeUintConstant(edram_dump::kMultiplierOffset)),
+      builder.makeUintConstant(edram_dump::kBias));
+  const spv::Id row_fast = builder.createBinOp(
+      spv::OpShiftRightLogical, type_uint,
+      builder.createBinOp(spv::OpIMul, type_uint, source_tile_index, multiplier), shift);
+  builder.createBranch(&merge);
+  builder.setBuildPoint(&fallback);
+  const spv::Id row_full =
       builder.createBinOp(spv::OpUDiv, type_uint, source_tile_index, source_pitch_tiles);
-  spv::Id source_tile_index_x =
-      builder.createBinOp(spv::OpUMod, type_uint, source_tile_index, source_pitch_tiles);
+  builder.createBranch(&merge);
+  builder.setBuildPoint(&merge);
+  id_vector_temp = {row_fast, fast.getId(), row_full, fallback.getId()};
+  const spv::Id source_tile_index_y = builder.createOp(spv::OpPhi, type_uint, id_vector_temp);
+  const spv::Id source_tile_index_x = builder.createBinOp(
+      spv::OpISub, type_uint, source_tile_index,
+      builder.createBinOp(spv::OpIMul, type_uint, source_tile_index_y, source_pitch_tiles));
   // Combine the source tile offset and the sample index within the tile.
   spv::Id source_sample_x = builder.createBinOp(
       spv::OpIAdd, type_uint,
@@ -7497,8 +7527,9 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
   DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
   bool edram_buffer_bound = false;
   VkDescriptorSet last_source_descriptor_set = VK_NULL_HANDLE;
-  DumpPitches last_pitches;
-  DumpOffsets last_offsets;
+  uint32_t last_pitches = 0;
+  static_assert(xenos::kEdramPitchTilesBits == 10 && xenos::kEdramBaseTilesBits == 11);
+  uint32_t last_offsets = 0;
   bool pitches_bound = false, offsets_bound = false;
   bool all_pipelines_available = true;
   const bool n6_enabled = n6_copy::Enabled();
@@ -7552,8 +7583,10 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
     DumpPitches pitches;
     pitches.dest_pitch = dump_pitch;
     pitches.source_pitch = rt_key.GetPitchTiles();
-    if (last_pitches != pitches) {
-      last_pitches = pitches;
+    const auto divider = edram_dump::kDividers[pitches.source_pitch];
+    const uint32_t packed_pitches = edram_dump::PackPitches(pitches.pitches, divider);
+    if (last_pitches != packed_pitches) {
+      last_pitches = packed_pitches;
       pitches_bound = false;
     }
     DumpOffsets offsets;
@@ -7612,13 +7645,14 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
                       source_shift_tiles);
         }
       }
-      if (last_offsets != offsets) {
-        last_offsets = offsets;
+      const uint32_t packed_offsets = edram_dump::PackOffsets(offsets.offsets, divider);
+      if (last_offsets != packed_offsets) {
+        last_offsets = packed_offsets;
         offsets_bound = false;
       }
       if (!pitches_bound) {
         // The only deferred pitch is the first one, with offsets still unbound.
-        const uint32_t constants[] = {last_pitches.pitches, last_offsets.offsets};
+        const uint32_t constants[] = {last_pitches, last_offsets};
         command_buffer.CmdVkPushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                           sizeof(constants), constants);
         pitches_bound = offsets_bound = true;

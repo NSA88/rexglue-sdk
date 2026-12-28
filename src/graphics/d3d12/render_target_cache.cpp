@@ -11,6 +11,8 @@
 
 #include "thirdparty/dxbc/DXBCChecksum.h"
 
+#include "../edram_dump.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -5996,8 +5998,29 @@ ID3D12PipelineState* D3D12RenderTargetCache::GetOrCreateDumpPipeline(DumpPipelin
   // r0.z = sample offset in the EDRAM
   // r0.w = X tile index within the tile row in the source texture
   // r1.x = Y tile row index within the source texture
+  // As in the Vulkan dump shader, r1.y holds the uniform shift (zero
+  // selects original division on possible unsigned underflow), r1.z the
+  // reciprocal and then the row. Preserve r0.xyz and r1.x until the MAD.
+  a.OpUShR(dxbc::Dest::R(1, 0b0010),
+           dxbc::Src::CB(kDumpCbufferOffsets, kDumpCbufferOffsets, 0, dxbc::Src::kXXXX),
+           dxbc::Src::LU(edram_dump::kShiftOffset));
+  a.OpIf(true, dxbc::Src::R(1, dxbc::Src::kYYYY));
+  a.OpUShR(dxbc::Dest::R(1, 0b0100),
+           dxbc::Src::CB(kDumpCbufferPitches, kDumpCbufferPitches, 0, dxbc::Src::kXXXX),
+           dxbc::Src::LU(edram_dump::kMultiplierOffset));
+  a.OpIAdd(dxbc::Dest::R(1, 0b0100), dxbc::Src::R(1, dxbc::Src::kZZZZ),
+           dxbc::Src::LU(edram_dump::kBias));
+  a.OpUMul(dxbc::Dest::Null(), dxbc::Dest::R(1, 0b0100), dxbc::Src::R(0, dxbc::Src::kWWWW),
+           dxbc::Src::R(1, dxbc::Src::kZZZZ));
+  a.OpUShR(dxbc::Dest::R(1, 0b0100), dxbc::Src::R(1, dxbc::Src::kZZZZ),
+           dxbc::Src::R(1, dxbc::Src::kYYYY));
+  a.OpIMAd(dxbc::Dest::R(0, 0b1000), -dxbc::Src::R(1, dxbc::Src::kZZZZ),
+           dxbc::Src::R(1, dxbc::Src::kXXXX), dxbc::Src::R(0, dxbc::Src::kWWWW));
+  a.OpMov(dxbc::Dest::R(1, 0b0001), dxbc::Src::R(1, dxbc::Src::kZZZZ));
+  a.OpElse();
   a.OpUDiv(dxbc::Dest::R(1, 0b0001), dxbc::Dest::R(0, 0b1000), dxbc::Src::R(0, dxbc::Src::kWWWW),
            dxbc::Src::R(1, dxbc::Src::kXXXX));
+  a.OpEndIf();
   // Add the source texture tile X offset to the source texture sample X
   // coordinate.
   // r0.x = X sample position within the source texture
@@ -6699,8 +6722,9 @@ bool D3D12RenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dump
   uint32_t last_descriptor_index_source = UINT32_MAX;
   uint32_t last_descriptor_index_stencil = UINT32_MAX;
   bool last_edram_uav_is_64bpp = false;
-  DumpOffsets last_offsets;
-  DumpPitches last_pitches;
+  static_assert(xenos::kEdramPitchTilesBits == 10 && xenos::kEdramBaseTilesBits == 11);
+  uint32_t last_offsets = 0;
+  uint32_t last_pitches = 0;
   bool all_pipelines_available = true;
   for (const DumpInvocation& invocation : dump_invocations_) {
     const ResolveCopyDumpRectangle& rectangle = invocation.rectangle;
@@ -6753,8 +6777,10 @@ bool D3D12RenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dump
     DumpPitches pitches;
     pitches.dest_pitch = dump_pitch;
     pitches.source_pitch = rt_key.GetPitchTiles();
-    if (last_pitches != pitches) {
-      last_pitches = pitches;
+    const auto divider = edram_dump::kDividers[pitches.source_pitch];
+    const uint32_t packed_pitches = edram_dump::PackPitches(pitches.pitches, divider);
+    if (last_pitches != packed_pitches) {
+      last_pitches = packed_pitches;
       root_parameters_set &= ~root_parameter_pitches_bit;
     }
     if (!(root_parameters_set & root_parameter_pitches_bit)) {
@@ -6802,8 +6828,9 @@ bool D3D12RenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dump
     for (uint32_t i = 0; i < dispatch_count; ++i) {
       const ResolveCopyDumpRectangle::Dispatch& dispatch = dispatches[i];
       offsets.dispatch_first_tile = dump_base + dispatch.offset;
-      if (last_offsets != offsets) {
-        last_offsets = offsets;
+      const uint32_t packed_offsets = edram_dump::PackOffsets(offsets.offsets, divider);
+      if (last_offsets != packed_offsets) {
+        last_offsets = packed_offsets;
         root_parameters_set &= ~kDumpRootParameterOffsetsBit;
       }
       if (!(root_parameters_set & kDumpRootParameterOffsetsBit)) {
