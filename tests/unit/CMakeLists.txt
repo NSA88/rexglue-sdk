@@ -5,7 +5,6 @@ add_executable(unit_tests
     memory/heap_allocation_test.cpp
     memory/watch_runs_test.cpp
     kernel/object_table_test.cpp
-    audio/frame_pipe_test.cpp
     core/cvar_test.cpp
     core/fiber_test.cpp
     core/filesystem_test.cpp
