@@ -257,8 +257,12 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object, ui
 X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_type,
                                uint32_t wait_reason, uint32_t processor_mode, uint32_t alertable,
                                uint64_t* opt_timeout) {
-  wait_detail::WaitArray<rex::thread::WaitHandle*> wait_handles(count);
+  if (!objects || !wait_detail::ValidWaitSet(count, wait_type))
+    return X_STATUS_INVALID_PARAMETER;
+  std::array<rex::thread::WaitHandle*, wait_detail::kMaxWaitObjects> wait_handles;
   for (size_t i = 0; i < count; ++i) {
+    if (!objects[i])
+      return X_STATUS_INVALID_PARAMETER;
     wait_handles[i] = objects[i]->GetWaitHandle();
     if (!wait_handles[i]) return X_STATUS_INVALID_PARAMETER;
   }

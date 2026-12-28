@@ -12,6 +12,10 @@ namespace rex::system::wait_detail {
 // Match the maximum supported by the native multiple-object wait.
 constexpr uint32_t kMaxWaitObjects = 64;
 
+constexpr bool ValidWaitSet(uint32_t count, uint32_t wait_type) {
+  return count && count <= kMaxWaitObjects && wait_type <= 1;
+}
+
 constexpr uint32_t FiniteMillis(uint32_t scaled) {
   return std::min(scaled, UINT32_MAX - 1);
 }
@@ -39,10 +43,13 @@ class WaitArray {
 // An array of object_ref is not an array of raw pointers.
 template <class T, class Ref>
 struct WaitObjects {
-  explicit WaitObjects(size_t count) : refs(count), objects(count), count_(count) {}
+  explicit WaitObjects(uint32_t count)
+      : refs(count <= kMaxWaitObjects ? count : 0), count_(count) {}
 
   template <class Lookup>
   bool Resolve(Lookup lookup) {
+    if (!count_ || count_ > kMaxWaitObjects)
+      return false;
     for (uint32_t i = 0; i < count_; ++i) {
       refs[i] = lookup(i);
       if (!refs[i]) return false;
@@ -52,10 +59,12 @@ struct WaitObjects {
   }
 
   WaitArray<Ref> refs;
-  WaitArray<T*> objects;
+  // Unlike Ref, pointers need no constructors or destructors. There is
+  // room for every valid native wait without a second heap allocation.
+  std::array<T*, kMaxWaitObjects> objects;
 
  private:
-  size_t count_;
+  uint32_t count_;
 };
 
 // Kernel times use 100 ns units. Preserve the existing relative polling
