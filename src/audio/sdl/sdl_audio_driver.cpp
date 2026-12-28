@@ -23,6 +23,7 @@
 #include <rex/audio/flow.h>
 #include <rex/audio/flags.h>
 #include <rex/audio/sdl/sdl_audio_driver.h>
+#include <rex/audio/stereo_boost.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
@@ -30,6 +31,10 @@
 #include <SDL3/SDL.h>
 
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
+REXCVAR_DEFINE_INT32(audio_stereo_boost_percent, 100, "Audio",
+                     "Stereo output gain in percent with linked soft peak limiting")
+    .range(100, 200)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 // Some endpoints report 5.1 or 7.1 but only play the front pair to the ears
 // (a "7.1" USB headset with its virtual surround off, an HDMI TV's own
@@ -147,6 +152,10 @@ bool SDLAudioDriver::InitializeDevice() {
       static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_),
       output_channels);
 
+  if (fold_to_stereo) {
+    stereo_boost_percent_ = std::clamp(REXCVAR_GET(audio_stereo_boost_percent), 100, 200);
+    REXAPU_INFO("Stereo output gain: {}%", stereo_boost_percent_);
+  }
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
     return false;
@@ -274,10 +283,12 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     const auto buffer = driver->pipe_.Front();
     if (buffer) {
       if (!mute) {
-        if (ch == 2)
+        if (ch == 2) {
           conversion::sequential_6_BE_to_interleaved_2_LE(data, buffer, channel_samples_, fold, gain);
-        else
+          BoostStereo(data, channel_samples_, driver->stereo_boost_percent_);
+        } else {
           conversion::sequential_6_BE_to_interleaved_6_LE(data, buffer, channel_samples_, mix, gain);
+        }
       }
       driver->ramp_.Output(data, channel_samples_, ch, mute);
       driver->started_ = true;

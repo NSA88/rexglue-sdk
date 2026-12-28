@@ -2273,7 +2273,30 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
 #if defined(_WIN32) && defined(REX_LOCAL_FRAME_TRACE)
   sync_trace::queue.Finish();
 #endif
-  rex_frame_recorder_end_frame();
+  // One frame recorder row per guest swap, ending once the swap is issued,
+  // with the host work done since the previous swap. The totals are taken
+  // every swap, even with the recorder off, so the first row after it is
+  // turned on doesn't hold everything since the last one. The level follows
+  // the cvar here, so it can change while the game runs.
+  {
+    const uint64_t events_now[4] = {
+        g_frame_events.texture_loads.load(std::memory_order_relaxed),
+        g_frame_events.upload_bytes.load(std::memory_order_relaxed),
+        g_frame_events.shader_translations.load(std::memory_order_relaxed),
+        g_frame_events.pipelines_created.load(std::memory_order_relaxed)};
+    auto since_last = [&](int i, uint64_t divisor = 1) {
+      const uint64_t amount = (events_now[i] - recorder_events_last_[i]) / divisor;
+      return amount > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(amount);
+    };
+    const rex::perf::FrameEventCounts events{since_last(0), since_last(1, 1024), since_last(2),
+                                             since_last(3)};
+    // Bytes short of a whole KB carry over to the next frame, so many small
+    // uploads still add up.
+    const uint64_t upload_remainder = (events_now[1] - recorder_events_last_[1]) % 1024;
+    std::memcpy(recorder_events_last_, events_now, sizeof(events_now));
+    recorder_events_last_[1] -= upload_remainder;
+    rex_frame_recorder_end_frame_events(&events);
+  }
   const auto record_level = static_cast<uint32_t>(std::max(0, REXCVAR_GET(frame_recorder)));
   rex_frame_recorder_set_level(record_level);
   if (record_level && REXCVAR_GET(log_guest_fps)) {

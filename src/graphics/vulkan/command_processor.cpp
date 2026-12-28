@@ -67,6 +67,7 @@
 #include "n6_descriptor_batch.h"
 #include "vertex_buffer_residency.h"
 #include "../../n1_vblank.h"
+#include "descriptor_set_bind_merge.h"
 
 // Legacy backend compatibility aliases for shared readback controls.
 REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
@@ -86,6 +87,11 @@ REXCVAR_DEFINE_BOOL(vulkan_skip_unused_index_address, true, "GPU/Vulkan",
 REXCVAR_DEFINE_BOOL(vulkan_reuse_texture_descriptor_sets, true, "GPU/Vulkan",
                     "Reuse a texture descriptor set written earlier in the submission when a "
                     "draw needs identical contents");
+REXCVAR_DEFINE_BOOL(vulkan_merge_descriptor_set_binds, false, "GPU/Vulkan",
+                    "When a draw needs new constants and pixel shader textures but the same "
+                    "vertex shader textures, bind its descriptor sets with one call instead of "
+                    "two (an empty set stands in for absent vertex shader textures)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // Fable II regenerates its forced readback texture every frame. Waiting for
 // each current resolve substantially reduced frame rates on the Steam Deck.
 REXCVAR_DEFINE_BOOL(readback_resolve_force_delayed, true, "GPU",
@@ -1375,14 +1381,15 @@ bool VulkanCommandProcessor::SetupContext() {
   descriptor_pool_create_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
   descriptor_pool_create_info.pNext = nullptr;
   descriptor_pool_create_info.flags = 0;
-  descriptor_pool_create_info.maxSets = 1;
+  // The shared memory and EDRAM set, and the empty set (a set slot, but no
+  // descriptors).
+  descriptor_pool_create_info.maxSets = 2;
   descriptor_pool_create_info.poolSizeCount = 1;
   descriptor_pool_create_info.pPoolSizes = descriptor_pool_sizes;
   // An empty descriptor set consumes a set slot, but no descriptors. If
   // reserving the extra slot fails, retry the original one-set pool.
   bool extra_slot = false;
-  if (n6_batch.owner == this) {
-    descriptor_pool_create_info.maxSets = 2;
+  {
     extra_slot = dfn.vkCreateDescriptorPool(device, &descriptor_pool_create_info, nullptr,
                                             &shared_memory_and_edram_descriptor_pool_) == VK_SUCCESS;
     descriptor_pool_create_info.maxSets = 1;
@@ -1412,7 +1419,8 @@ bool VulkanCommandProcessor::SetupContext() {
     empty_info.pSetLayouts = &descriptor_set_layout_empty_;
     VkDescriptorSet empty = VK_NULL_HANDLE;
     if (dfn.vkAllocateDescriptorSets(device, &empty_info, &empty) == VK_SUCCESS) {
-      n6_batch.empty = empty;
+      empty_descriptor_set_ = empty;
+      if (n6_batch.owner == this) n6_batch.empty = empty;
     }
   }
   VkDescriptorBufferInfo
@@ -2441,8 +2449,10 @@ void VulkanCommandProcessor::ShutdownContext() {
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, gamma_ramp_buffer_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, gamma_ramp_buffer_memory_);
 
+  // Frees the sets allocated from it.
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
                                          shared_memory_and_edram_descriptor_pool_);
+  empty_descriptor_set_ = VK_NULL_HANDLE;
 
   texture_cache_.reset();
 
@@ -8438,12 +8448,30 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
   }
   uint32_t descriptor_sets_remaining =
       descriptor_sets_needed & ~current_graphics_descriptor_sets_bound_up_to_date_;
-  static_assert(SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram == 0 &&
-                SpirvShaderTranslator::kDescriptorSetConstants == 1 &&
-                SpirvShaderTranslator::kDescriptorSetTexturesVertex == 2 &&
-                SpirvShaderTranslator::kDescriptorSetTexturesPixel == 3 &&
-                SpirvShaderTranslator::kDescriptorSetCount == 4);
-  if (n6_batch.TryBind(
+  if (REXCVAR_GET(vulkan_merge_descriptor_set_binds)) {
+    static_assert(SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram == 0 &&
+                      SpirvShaderTranslator::kDescriptorSetConstants == 1 &&
+                      SpirvShaderTranslator::kDescriptorSetTexturesVertex == 2 &&
+                      SpirvShaderTranslator::kDescriptorSetTexturesPixel == 3 &&
+                      SpirvShaderTranslator::kDescriptorSetCount == 4,
+                  "PlanMergedDescriptorSetBind assumes this set numbering");
+    VkDescriptorSet merged_sets[4];
+    MergedDescriptorSetBind merged_bind;
+    if (PlanMergedDescriptorSetBind(descriptor_sets_needed, descriptor_sets_remaining,
+                                    current_graphics_descriptor_set_values_up_to_date_,
+                                    texture_set_layouts[0] == descriptor_set_layout_empty_,
+                                    current_graphics_descriptor_sets_, empty_descriptor_set_,
+                                    merged_sets, merged_bind)) {
+      ++work_stats_.descriptor_set_binds;
+      // Always includes the constants set, the only one with dynamic offsets.
+      deferred_command_buffer_->CmdVkBindDescriptorSets(
+          VK_PIPELINE_BIND_POINT_GRAPHICS,
+          current_guest_graphics_pipeline_layout_->GetPipelineLayout(), merged_bind.first_set,
+          merged_bind.set_count, merged_sets + merged_bind.first_set,
+          SpirvShaderTranslator::kConstantBufferCount, current_constants_dynamic_offsets_);
+      descriptor_sets_remaining = 0;
+    }
+  } else if (n6_batch.TryBind(
           this, descriptor_sets_needed, descriptor_sets_remaining,
           current_graphics_descriptor_set_values_up_to_date_,
           texture_set_layouts[0] == descriptor_set_layout_empty_, current_graphics_descriptor_sets_,

@@ -5,6 +5,7 @@ add_executable(unit_tests
     memory/heap_allocation_test.cpp
     memory/watch_runs_test.cpp
     kernel/object_table_test.cpp
+    audio/frame_pipe_test.cpp
     core/cvar_test.cpp
     core/fiber_test.cpp
     core/filesystem_test.cpp
@@ -26,6 +27,7 @@ add_executable(unit_tests
     graphics/shader_constant_overrides_test.cpp
     graphics/vertex_fetch_validity_test.cpp
     graphics/d3d12_pipeline_storage_test.cpp
+    graphics/descriptor_set_bind_merge_test.cpp
     core/hash_test.cpp
     core/stream_test.cpp
     core/chrono_test.cpp

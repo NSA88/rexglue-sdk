@@ -809,6 +809,11 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   VkDescriptorPool shared_memory_and_edram_descriptor_pool_ = VK_NULL_HANDLE;
   VkDescriptorSet shared_memory_and_edram_descriptor_set_;
+  // A set of descriptor_set_layout_empty_ (no descriptors), from the same pool,
+  // so that vulkan_merge_descriptor_set_binds can bind it in place of the
+  // vertex texture set of a draw whose vertex shader uses no textures. Null if
+  // its allocation failed.
+  VkDescriptorSet empty_descriptor_set_ = VK_NULL_HANDLE;
 
   // Bytes 0x0...0x3FF - 256-entry gamma ramp table with B10G10R10X2 data (read
   // as R10G10B10X2 with swizzle).
