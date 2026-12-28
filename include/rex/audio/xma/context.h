@@ -15,6 +15,7 @@
 #include <atomic>
 #include <mutex>
 
+#include <rex/audio/xma/transfer.h>
 #include <rex/kernel.h>
 #include <rex/memory.h>
 #include <rex/thread.h>
@@ -263,7 +264,7 @@ class XmaContext {
   void StoreContextMerged(const XMA_CONTEXT_DATA& data, const XMA_CONTEXT_DATA& initial_data,
                           uint8_t* context_ptr);
 
-  static void ConvertFrame(const uint8_t** samples, bool is_two_channel, uint8_t* output_buffer);
+  static void ConvertRange(const float* left, const float* right, uint32_t count, int16_t* out);
 
   memory::Memory* memory_ = nullptr;
   std::unique_ptr<rex::thread::Event> work_completion_event_;
@@ -280,12 +281,7 @@ class XmaContext {
   AVCodecContext* av_context_ = nullptr;
   AVFrame* av_frame_ = nullptr;
 
-  // Conversion buffer for up to 2-channel frame
-  std::array<uint8_t, kBytesPerFrameChannel * 2> raw_frame_;
-  // Freshly decoded block, before start-padding realignment
-  std::array<uint8_t, kBytesPerFrameChannel * 2> decoded_frame_;
-  // Tail of the previous decoded block, awaiting the next block's padding head
-  std::array<uint8_t, kBytesPerFrameChannel * 2> carry_frame_;
+  xma::PcmAssembler<kSamplesPerFrame, kDecoderStartPadding> pcm_;
 
   // Output buffer tracking
   int32_t remaining_subframe_blocks_in_output_buffer_ = 0;
@@ -298,7 +294,6 @@ class XmaContext {
   // Start-padding realignment state. Attributes belong to the frame whose
   // samples are still being assembled, so they land one decode after the frame
   // they describe.
-  bool carry_valid_ = false;
   uint8_t pending_output_limit_ = 0;
   uint8_t pending_start_skip_ = 0;
 };

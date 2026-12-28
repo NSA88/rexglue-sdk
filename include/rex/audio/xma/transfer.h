@@ -3,10 +3,53 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 
 namespace rex::audio::xma {
+
+// FFmpeg emits the first Padding samples at the end of the preceding
+// logical frame. Finish the previous slot in place and start the next in
+// the other slot. Only advance once the consumer drained the ready frame.
+template <uint32_t Samples, uint32_t Padding>
+class PcmAssembler {
+  static_assert(Padding < Samples);
+
+ public:
+  void Reset() {
+    carry_channels_ = 0;
+    ready_channels_ = 0;
+  }
+
+  template <typename Convert>
+  bool Append(bool stereo, Convert convert) {
+    constexpr uint32_t tail = Samples - Padding;
+    const uint32_t channels = stereo ? 2 : 1;
+    const bool ready = carry_channels_ == channels;
+    if (ready) {
+      convert(0, Padding, slots_[carry_].data() + tail * channels);
+    }
+    carry_ ^= 1;
+    convert(Padding, tail, slots_[carry_].data());
+    carry_channels_ = channels;
+    ready_channels_ = ready ? channels : 0;
+    return ready;
+  }
+
+  const uint8_t* data() const {
+    return reinterpret_cast<const uint8_t*>(slots_[carry_ ^ 1].data());
+  }
+  uint32_t size_bytes() const { return ready_channels_ * Samples * sizeof(int16_t); }
+
+ private:
+  // The uninitialized part of a slot is never exposed. A ready slot has
+  // received both its tail and its head, even after a reset or channel change.
+  std::array<int16_t, Samples * 2> slots_[2];
+  uint8_t carry_ = 0;
+  uint8_t carry_channels_ = 0;
+  uint8_t ready_channels_ = 0;
+};
 
 struct DrainPlan {
   uint32_t first;
