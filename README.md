@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **Fable II M4 runtime** · [SDK changes and credits](https://github.com/NSA88/rexglue-sdk/blob/experimental/m4-upstream/README.md) · [Game and SDK build instructions](https://github.com/NSA88/Fable-2-Recomp/blob/experimental/m4-upstream/README.md#build-m4-on-windows)
+>
+> The experimental runtime lives on [`experimental/m4-upstream`](https://github.com/NSA88/rexglue-sdk/tree/experimental/m4-upstream). Use the revision pinned by the game for matching headers, code generation and GPU plugins. The general ReXGlue releases and CI links below refer to upstream builds.
+
 > [!CAUTION]
 > This project is in early development. Expect things to not work quite right and there to be significant changes and breaking public API updates as development progresses. Contributions and feedback are welcome, but please be aware that the codebase is still evolving rapidly.
 
