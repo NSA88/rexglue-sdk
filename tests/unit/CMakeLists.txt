@@ -31,6 +31,7 @@ add_executable(unit_tests
     graphics/shader_constant_overrides_test.cpp
     graphics/vertex_fetch_validity_test.cpp
     graphics/d3d12_pipeline_storage_test.cpp
+    graphics/descriptor_table_state_test.cpp
     graphics/descriptor_set_bind_merge_test.cpp
     core/hash_test.cpp
     core/stream_test.cpp
