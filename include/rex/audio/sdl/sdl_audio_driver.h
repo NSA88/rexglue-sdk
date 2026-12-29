@@ -17,6 +17,7 @@
 #include <rex/audio/clocked_audio_sink.h>
 #include <rex/audio/downmix.h>
 #include <rex/audio/sdl/frame_pipe.h>
+#include <rex/audio/sdl/gap_ramp.h>
 #include <rex/thread.h>
 
 #include <SDL3/SDL.h>
@@ -55,7 +56,9 @@ class SDLAudioDriver : public AudioDriver {
   static const uint32_t frame_size_ = sizeof(float) * frame_samples_;
   static_assert(FramePipe::kChannelSamples == channel_samples_ &&
                 FramePipe::kChannels == frame_channels_);
+  static_assert(GapRamp::kMaxChannels >= frame_channels_);
   FramePipe pipe_;
+  GapRamp ramp_;  // Device callback only.
 };
 
 }  // namespace rex::audio::sdl

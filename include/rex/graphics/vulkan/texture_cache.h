@@ -148,9 +148,12 @@ class VulkanTextureCache final : public TextureCache {
   // several formats within a frame) that the resolve of a width x height
   // rectangle can be written to directly. False if there are none.
   // only_dependents_out: no other texture currently holds data loaded from
-  // the destination memory, so the copy to memory may be skipped.
+  // the destination memory, so the copy to memory may be skipped. Finding that
+  // out walks the watches of the destination under the global lock, so it's
+  // done only if check_dependents is true (the caller may skip the copy);
+  // otherwise only_dependents_out stays false.
   bool PrepareDirectResolve(const draw_util::ResolveInfo& resolve_info, uint32_t width,
-                            uint32_t height, bool& only_dependents_out);
+                            uint32_t height, bool check_dependents, bool& only_dependents_out);
   // Copies the rectangle at source_x, source_y of the image (already in the
   // transfer source layout, its barrier pending) to the prepared textures and
   // makes them up to date.
@@ -250,6 +253,7 @@ class VulkanTextureCache final : public TextureCache {
     void set_direct_resolve_candidate() { direct_resolve_candidate_ = true; }
 
     // Doesn't transition (the caller must insert the barrier).
+    Usage usage() const { return usage_; }
     Usage SetUsage(Usage new_usage) {
       Usage old_usage = usage_;
       usage_ = new_usage;
@@ -257,7 +261,9 @@ class VulkanTextureCache final : public TextureCache {
     }
 
     VkImageView GetView(bool is_signed, uint32_t host_swizzle, bool is_array = true);
-    VkImageView GetOrCreate3DAs2DImageView(bool is_signed, uint32_t host_swizzle);
+    void Prepare3DAs2D();
+    VkImageView Get3DAs2DImageView(bool is_signed, uint32_t host_swizzle);
+    bool NeedsTransferBarrier(uint32_t first_level, uint32_t last_level);
 
    private:
     union ViewKey {
@@ -319,8 +325,8 @@ class VulkanTextureCache final : public TextureCache {
     uint32_t last_view_inputs_ = 0;
     VkImageView last_view_ = VK_NULL_HANDLE;
     std::unique_ptr<VulkanTexture> texture_3d_as_2d_;
-    VkImageView image_view_3d_as_2d_unsigned_ = VK_NULL_HANDLE;
-    VkImageView image_view_3d_as_2d_signed_ = VK_NULL_HANDLE;
+    bool slice_ready_ = false;
+    uint32_t written_levels_ = 0;
   };
 
   struct VulkanTextureBinding {
@@ -370,6 +376,8 @@ class VulkanTextureCache final : public TextureCache {
   void ShutdownScaledResolveBuffer();
 
   const HostFormatPair& GetHostFormatPair(TextureKey key) const;
+  std::unique_ptr<VulkanTexture> CreateTextureResource(TextureKey key, bool slice_3d);
+  void PrepareTransferWrite(VulkanTexture& texture, uint32_t first_level, uint32_t last_level);
 
   void GetTextureUsageMasks(VulkanTexture::Usage usage, VkPipelineStageFlags& stage_mask,
                             VkAccessFlags& access_mask, VkImageLayout& layout);
@@ -480,6 +488,8 @@ class VulkanTextureCache final : public TextureCache {
   // Whether the host supports the copies direct resolves make into textures of
   // this guest format.
   bool IsDirectResolveFormat(xenos::TextureFormat format) const;
+  bool direct_resolve_blit_from_8888_supported_ = false;
+  bool direct_resolve_blit_from_2101010_supported_ = false;
   bool direct_resolve_blit_to_1555_supported_ = false;
   bool direct_resolve_blit_to_2101010_supported_ = false;
   bool direct_resolve_blit_to_8888_supported_ = false;

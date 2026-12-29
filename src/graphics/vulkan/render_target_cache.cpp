@@ -39,6 +39,9 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/ui/vulkan/util.h>
+#include "texture_transfer.h"
+
+#include "edram_dump_dispatch.h"
 
 REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
                       "Vulkan render target implementation path")
@@ -55,6 +58,13 @@ REXCVAR_DEFINE_BOOL(skip_color_overwrite_transfers, false, "GPU/Vulkan",
                     "the draw that needs it is a single rectangle writing every pixel of the "
                     "copied area unconditionally (no blending, alpha test, discard, depth or "
                     "stencil test, all components written)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(vulkan_batch_edram_dumps, false, "GPU/Vulkan",
+                    "When render targets are written to the EDRAM buffer for a resolve, dump "
+                    "whole rows of tiles with one compute dispatch instead of up to three, and "
+                    "set the EDRAM and source descriptor sets and the first push constants "
+                    "with one call each")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 // DEFINE_string(
@@ -1285,10 +1295,8 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
     const bool samples_usable =
         edram_info.msaa_samples == xenos::MsaaSamples::k1X ||
         (direct_mode >= 2 && direct_same_format &&
-         ((edram_info.msaa_samples == xenos::MsaaSamples::k2X &&
-           sample_select == xenos::CopySampleSelect::k01) ||
-          (edram_info.msaa_samples == xenos::MsaaSamples::k4X &&
-           sample_select == xenos::CopySampleSelect::k0123)));
+         texture_transfer::CanAverageSamples(edram_info.msaa_samples, sample_select,
+                                             msaa_2x_attachments_supported_));
     direct_copy_mode = edram_info.msaa_samples != xenos::MsaaSamples::k1X
                            ? DeferredCommandBuffer::ImageCopyMode::kResolve
                        : direct_same_format ? DeferredCommandBuffer::ImageCopyMode::kCopy
@@ -1329,15 +1337,18 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
             (tile_offset / edram_info.pitch_tiles) * tile_height_pixels +
             (uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8)
              << xenos::kResolveAlignmentPixelsLog2);
+        // only_dependents is only used when the copy to memory may be skipped.
+        const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
+        const bool check_dependents = !memory_copy_required && skip_mode > 0;
         bool only_dependents = false;
         if (source_x + width <= rt_key.GetWidth() &&
             source_y + height <=
                 GetRenderTargetHeight(rt_key.pitch_tiles_at_32bpp, rt_key.msaa_samples) &&
-            texture_cache.PrepareDirectResolve(resolve_info, width, height, only_dependents)) {
+            texture_cache.PrepareDirectResolve(resolve_info, width, height, check_dependents,
+                                               only_dependents)) {
           direct_source = &vulkan_rt;
           direct_source_x = int32_t(source_x);
           direct_source_y = int32_t(source_y);
-          const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
           direct_skip_memory =
               !memory_copy_required && (skip_mode >= 2 || (skip_mode == 1 && only_dependents));
           direct_invalidate_others = direct_skip_memory && !only_dependents;
@@ -1382,12 +1393,12 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
       if (edram_info.msaa_samples == xenos::MsaaSamples::k1X) {
         samples_ok = true;
         direct_convert_samples[0] = 0;
-      } else if (edram_info.msaa_samples == xenos::MsaaSamples::k2X &&
-                 msaa_2x_attachments_supported_) {
-        const int32_t host_0 =
-            int32_t(draw_util::GetD3D10SampleIndexForGuest2xMSAA(0, true));
-        const int32_t host_1 =
-            int32_t(draw_util::GetD3D10SampleIndexForGuest2xMSAA(1, true));
+      } else if (edram_info.msaa_samples == xenos::MsaaSamples::k2X) {
+        // Unlike a fixed-function resolve, this shader selects its samples.
+        const int32_t host_0 = int32_t(
+            draw_util::GetD3D10SampleIndexForGuest2xMSAA(0, msaa_2x_attachments_supported_));
+        const int32_t host_1 = int32_t(
+            draw_util::GetD3D10SampleIndexForGuest2xMSAA(1, msaa_2x_attachments_supported_));
         if (sample_select == xenos::CopySampleSelect::k0) {
           samples_ok = true;
           direct_convert_samples[0] = host_0;
@@ -1442,25 +1453,42 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           if (tile_merge_second_resolve) {
             source_y += tile_merge_.first_tile_height;
           }
+          const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
+          const bool check_dependents = !memory_copy_required && skip_mode > 0;
           bool only_dependents = false;
           if (source_x + width <= rt_key.GetWidth() &&
               source_y + height <=
                   GetRenderTargetHeight(rt_key.pitch_tiles_at_32bpp, rt_key.msaa_samples) &&
               width <= kDirectConvertImageSize && height <= kDirectConvertImageSize &&
-              texture_cache.PrepareDirectResolve(resolve_info, width, height, only_dependents)) {
+              texture_cache.PrepareDirectResolve(resolve_info, width, height, check_dependents,
+                                                 only_dependents)) {
             direct_source = &vulkan_rt;
             direct_source_x = int32_t(source_x);
             direct_source_y = int32_t(source_y);
             direct_convert_mode = mode;
             direct_convert_width = width;
             direct_convert_height = height;
-            const int32_t skip_mode = REXCVAR_GET(resolve_direct_skip_memory);
             direct_skip_memory =
                 !memory_copy_required && (skip_mode >= 2 || (skip_mode == 1 && only_dependents));
             direct_invalidate_others = direct_skip_memory && !only_dependents;
           }
         }
       }
+    }
+  }
+
+  // Determine whether the conversion can actually run before omitting the
+  // memory path. Pipeline compilation, image allocation and descriptor setup
+  // can fail independently. In that case the regular resolve is authoritative.
+  VkImage converted = VK_NULL_HANDLE;
+  if (direct_source && direct_convert_mode != UINT32_MAX) {
+    command_processor_.SetGpuTimeCategory(VulkanCommandProcessor::kGpuTimeResolve);
+    converted = RunDirectConvert(direct_convert_mode, *direct_source, direct_source_x,
+                                 direct_source_y, direct_convert_width, direct_convert_height,
+                                 direct_convert_samples[0], direct_convert_samples[1]);
+    if (converted == VK_NULL_HANDLE) {
+      direct_source = nullptr;
+      direct_skip_memory = false;
     }
   }
 
@@ -1622,23 +1650,11 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
     copied = true;
   }
 
-  if (direct_source && direct_convert_mode != UINT32_MAX) {
-    // Converted into the scratch image, then copied from there.
+  if (converted != VK_NULL_HANDLE) {
     command_processor_.SetGpuTimeCategory(VulkanCommandProcessor::kGpuTimeResolve);
-    VkImage converted = RunDirectConvert(
-        direct_convert_mode, *direct_source, direct_source_x, direct_source_y,
-        direct_convert_width, direct_convert_height, direct_convert_samples[0],
-        direct_convert_samples[1]);
-    if (converted == VK_NULL_HANDLE) {
-      // Too late to take the path through memory if it was skipped: this
-      // only happens if the shader or the scratch image can't be created,
-      // the first time.
-      REXGPU_ERROR("VulkanRenderTargetCache: direct HDR/depth resolve conversion failed");
-    } else {
-      texture_cache.CommitDirectResolve(resolve_info, converted,
-                                        DeferredCommandBuffer::ImageCopyMode::kCopy, 0, 0,
-                                        direct_invalidate_others);
-    }
+    texture_cache.CommitDirectResolve(resolve_info, converted,
+                                      DeferredCommandBuffer::ImageCopyMode::kCopy, 0, 0,
+                                      direct_invalidate_others);
   } else if (direct_source) {
     command_processor_.SetGpuTimeCategory(VulkanCommandProcessor::kGpuTimeResolve);
     VulkanRenderTarget& vulkan_rt = *direct_source;
@@ -2403,11 +2419,12 @@ struct DirectConvertConstants {
 }  // namespace
 
 bool VulkanRenderTargetCache::EnsureDirectConvertLayouts() {
-  if (direct_convert_pipeline_layouts_[0] != VK_NULL_HANDLE) {
-    return true;
-  }
+  // A failed second layout can leave the first one allocated for cleanup.
   if (direct_convert_layouts_failed_) {
     return false;
+  }
+  if (direct_convert_pipeline_layouts_[0] != VK_NULL_HANDLE) {
+    return true;
   }
   direct_convert_layouts_failed_ = true;
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
@@ -2489,10 +2506,14 @@ VkPipeline VulkanRenderTargetCache::GetDirectConvertPipeline(uint32_t mode, bool
 
 bool VulkanRenderTargetCache::EnsureDirectConvertImage(uint32_t mode) {
   DirectConvertImage& scratch = direct_convert_images_[mode];
+  // An allocated image alone is unusable if its view or descriptor failed.
+  if (scratch.failed) {
+    return false;
+  }
   if (scratch.image != VK_NULL_HANDLE) {
     return true;
   }
-  if (scratch.failed || !EnsureDirectConvertLayouts()) {
+  if (!EnsureDirectConvertLayouts()) {
     return false;
   }
   scratch.failed = true;
@@ -2630,11 +2651,14 @@ void VulkanRenderTargetCache::DestroyDirectConvertResources() {
     ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device, scratch.memory);
     scratch.descriptor_set = VK_NULL_HANDLE;
     scratch.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    scratch.failed = false;
   }
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
                                          direct_convert_descriptor_pool_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
                                          direct_convert_storage_layout_);
+  direct_convert_layouts_failed_ = false;
+  std::memset(direct_convert_pipeline_failed_, 0, sizeof(direct_convert_pipeline_failed_));
 }
 
 bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
@@ -7437,6 +7461,14 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
   DumpOffsets last_offsets;
   bool pitches_bound = false, offsets_bound = false;
   bool all_pipelines_available = true;
+  const bool batch = REXCVAR_GET(vulkan_batch_edram_dumps);
+  static_assert(kDumpDescriptorSetEdram == 0 && kDumpDescriptorSetSource == 1 &&
+                kDumpDescriptorSetCount == 2);
+  static_assert(kDumpPushConstantPitches == 0 && kDumpPushConstantOffsets == 1 &&
+                kDumpPushConstantCount == 2);
+  static_assert((xenos::kEdramTileWidthSamples / 2) % kDumpSamplesPerGroupX == 0 &&
+                xenos::kEdramTileHeightSamples % kDumpSamplesPerGroupY == 0);
+  static_assert(xenos::kEdramTileCount == (1u << xenos::kEdramBaseTilesBits));
   for (const DumpInvocation& invocation : dump_invocations_) {
     const ResolveCopyDumpRectangle& rectangle = invocation.rectangle;
     auto& vulkan_rt = *static_cast<VulkanRenderTarget*>(rectangle.render_target);
@@ -7452,16 +7484,26 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
     VkPipelineLayout pipeline_layout =
         rt_key.is_depth ? dump_pipeline_layout_depth_ : dump_pipeline_layout_color_;
 
+    VkDescriptorSet source_descriptor_set = vulkan_rt.GetDescriptorSetTransferSource();
     // Only need to bind the EDRAM buffer once (relying on pipeline layout
     // compatibility).
     if (!edram_buffer_bound) {
       edram_buffer_bound = true;
-      command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
-                                             kDumpDescriptorSetEdram, 1,
-                                             &edram_storage_buffer_descriptor_set_, 0, nullptr);
+      if (batch && source_descriptor_set != VK_NULL_HANDLE) {
+        // Together with the first source.
+        const VkDescriptorSet descriptor_sets[] = {edram_storage_buffer_descriptor_set_,
+                                                   source_descriptor_set};
+        command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
+                                               kDumpDescriptorSetEdram, kDumpDescriptorSetCount,
+                                               descriptor_sets, 0, nullptr);
+        last_source_descriptor_set = source_descriptor_set;
+      } else {
+        command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
+                                               kDumpDescriptorSetEdram, 1,
+                                               &edram_storage_buffer_descriptor_set_, 0, nullptr);
+      }
     }
 
-    VkDescriptorSet source_descriptor_set = vulkan_rt.GetDescriptorSetTransferSource();
     if (last_source_descriptor_set != source_descriptor_set) {
       last_source_descriptor_set = source_descriptor_set;
       command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout,
@@ -7476,12 +7518,6 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
       last_pitches = pitches;
       pitches_bound = false;
     }
-    if (!pitches_bound) {
-      pitches_bound = true;
-      command_buffer.CmdVkPushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                                        sizeof(uint32_t) * kDumpPushConstantPitches,
-                                        sizeof(last_pitches), &last_pitches);
-    }
 
     DumpOffsets offsets;
     offsets.source_base_tiles = rt_key.base_tiles;
@@ -7491,6 +7527,22 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
         rt_key == dump_source_shift_key_ ? dump_source_shift_tiles_ : 0;
     ResolveCopyDumpRectangle::Dispatch dispatches[ResolveCopyDumpRectangle::kMaxDispatches];
     uint32_t dispatch_count = rectangle.GetDispatches(dump_pitch, dump_row_length_used, dispatches);
+    // With a source shift, the offsets are found for each dispatch separately.
+    if (batch && !source_shift_tiles) {
+      dispatch_count = JoinEdramDumpDispatches(
+          dispatches, dispatch_count, dump_pitch,
+          draw_resolution_scale_x() *
+              (xenos::kEdramTileWidthSamples >> uint32_t(rt_key.Is64bpp())) / kDumpSamplesPerGroupX,
+          xenos::kEdramTileCount);
+    }
+    // When the offsets will be set too, set the pitches with them (they're next
+    // to each other), unless batching is off.
+    if (!pitches_bound && (!batch || offsets_bound || !dispatch_count)) {
+      pitches_bound = true;
+      command_buffer.CmdVkPushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                        sizeof(uint32_t) * kDumpPushConstantPitches,
+                                        sizeof(last_pitches), &last_pitches);
+    }
     for (uint32_t i = 0; i < dispatch_count; ++i) {
       const ResolveCopyDumpRectangle::Dispatch& dispatch = dispatches[i];
       offsets.dispatch_first_tile = dump_base + dispatch.offset;
@@ -7521,6 +7573,15 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
       if (last_offsets != offsets) {
         last_offsets = offsets;
         offsets_bound = false;
+      }
+      if (!pitches_bound) {
+        // Put off above: the offsets aren't set either.
+        const uint32_t push_constants[] = {last_pitches.pitches, last_offsets.offsets};
+        command_buffer.CmdVkPushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                          sizeof(uint32_t) * kDumpPushConstantPitches,
+                                          sizeof(push_constants), push_constants);
+        pitches_bound = true;
+        offsets_bound = true;
       }
       if (!offsets_bound) {
         offsets_bound = true;

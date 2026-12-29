@@ -2,16 +2,26 @@
 
 add_executable(unit_tests
     test_memory.cpp
+    graphics/texture_transfer_test.cpp
     memory/heap_allocation_test.cpp
     kernel/object_table_test.cpp
     audio/frame_pipe_test.cpp
+    audio/xma_transfer_test.cpp
     core/cvar_test.cpp
     core/fiber_test.cpp
     core/filesystem_test.cpp
     core/frame_recorder_test.cpp
     core/vfs_overwrite_test.cpp
+    graphics/completed_queries_test.cpp
     graphics/hdr_output_test.cpp
+    graphics/edram_dump_dispatch_test.cpp
+    graphics/vertex_buffer_request_batch_test.cpp
+    graphics/index_buffer_binding_test.cpp
+    graphics/constant_register_copy_test.cpp
+    graphics/vertex_buffer_residency_test.cpp
+    graphics/shared_memory_upload_ranges_test.cpp
     graphics/shader_constant_overrides_test.cpp
+    graphics/descriptor_set_bind_merge_test.cpp
     core/hash_test.cpp
     core/stream_test.cpp
     core/chrono_test.cpp
@@ -25,12 +35,14 @@ add_executable(unit_tests
     codegen/codegen_writer_test.cpp
     codegen/output_partition_test.cpp
     codegen/output_stamp_test.cpp
+    graphics/pipeline_records_test.cpp
 )
 
 target_sources(unit_tests PRIVATE
     audio/output_mix_test.cpp
     # Exercise the internal mixer without exporting test hooks from rexruntime.
     ${PROJECT_SOURCE_DIR}/src/audio/downmix.cpp
+    graphics/vertex_fetch_validity_test.cpp
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/ui.cpp
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/progress.cpp
 )
