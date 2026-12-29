@@ -53,6 +53,7 @@
 #include <rex/ui/vulkan/instance.h>
 #include "../../n1_vblank.h"
 #include "n8_driver_cache.h"
+#include "recent_pipeline.h"
 #include "pipeline_completion.h"
 #include "pipeline_records.h"
 
@@ -961,8 +962,9 @@ void VulkanPipelineCache::EndSubmission() {
   }
 
   if (n8_enabled_ && n8_probes_ >= 100000) {
-    REXGPU_INFO("[n8-reuse] hits={} probes={} new={}",n8_hits_,n8_probes_,n8_misses_);
-    n8_hits_=n8_probes_=n8_misses_=0;
+    REXGPU_INFO("[n8-reuse] hits={} probes={} new={} secondary={}",
+                n8_hits_, n8_probes_, n8_misses_, n8_secondary_hits_);
+    n8_hits_ = n8_probes_ = n8_misses_ = n8_secondary_hits_ = 0;
   }
   ProcessDeferredPipelineDestructions(false);
 }
@@ -1015,7 +1017,7 @@ void VulkanPipelineCache::Shutdown() {
     n1_destroy_cache_ = nullptr;
   }
   // Destroy all pipelines.
-  std::fill_n(n8_recent_,128,nullptr);
+  for (auto& pair : n8_recent_) pair[0] = pair[1] = nullptr;
   last_pipeline_ = nullptr;
   for (const auto& pipeline_pair : pipelines_) {
     VkPipeline pipeline = pipeline_pair.second.pipeline.load(std::memory_order_acquire);
@@ -1259,27 +1261,28 @@ bool VulkanPipelineCache::ConfigurePipeline(
   if (!EnsureShadersTranslated(vertex_shader, pixel_shader)) {
     return false;
   }
-  if (shader_storage_file_ &&
-      vertex_shader->shader().ucode_storage_index() != shader_storage_index_) {
-    vertex_shader->shader().set_ucode_storage_index(shader_storage_index_);
-    assert_not_null(storage_write_thread_);
-    shader_storage_file_flush_needed_ = true;
-    {
-      std::lock_guard<std::mutex> lock(storage_write_request_lock_);
-      storage_write_shader_queue_.push_back(&vertex_shader->shader());
+  if (shader_storage_file_) {
+    const bool write_vertex = vertex_shader->shader().ucode_storage_index() != shader_storage_index_;
+    const bool write_pixel = pixel_shader &&
+                             pixel_shader->shader().ucode_storage_index() != shader_storage_index_;
+    if (write_vertex || write_pixel) {
+      // Preserve vertex-before-pixel order and publish the pair together.
+      // Only StorageWriteThread waits on this condition variable.
+      assert_not_null(storage_write_thread_);
+      shader_storage_file_flush_needed_ = true;
+      {
+        std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+        if (write_vertex) {
+          vertex_shader->shader().set_ucode_storage_index(shader_storage_index_);
+          storage_write_shader_queue_.push_back(&vertex_shader->shader());
+        }
+        if (write_pixel && pixel_shader->shader().ucode_storage_index() != shader_storage_index_) {
+          pixel_shader->shader().set_ucode_storage_index(shader_storage_index_);
+          storage_write_shader_queue_.push_back(&pixel_shader->shader());
+        }
+      }
+      storage_write_request_cond_.notify_one();
     }
-    storage_write_request_cond_.notify_all();
-  }
-  if (pixel_shader && shader_storage_file_ &&
-      pixel_shader->shader().ucode_storage_index() != shader_storage_index_) {
-    pixel_shader->shader().set_ucode_storage_index(shader_storage_index_);
-    assert_not_null(storage_write_thread_);
-    shader_storage_file_flush_needed_ = true;
-    {
-      std::lock_guard<std::mutex> lock(storage_write_request_lock_);
-      storage_write_shader_queue_.push_back(&pixel_shader->shader());
-    }
-    storage_write_request_cond_.notify_all();
   }
 
   PipelineDescription description;
@@ -1316,14 +1319,15 @@ bool VulkanPipelineCache::ConfigurePipeline(
   N8Entry** slot = nullptr;
   if (n8_enabled_) {
     ++n8_probes_;
-    slot = &n8_recent_[description.GetHash() & 127];
-    N8Entry* cached = *slot;
-    if (cached && cached->first == description) {
+    slot = n8_recent_[description.GetHash() & 127];
+    bool secondary;
+    if (auto* cached = FindRecentPipeline(slot, description, secondary)) {
       VkPipeline handle = cached->second.pipeline.load(std::memory_order_acquire);
       auto* layout = cached->second.pipeline_layout.load(std::memory_order_acquire);
       if (handle && layout) {
         last_pipeline_ = cached;
         ++n8_hits_;
+        n8_secondary_hits_ += secondary;
         pipeline_out = handle;
         pipeline_layout_out = layout;
         if (pipeline_handle_out) *pipeline_handle_out = &cached->second;
@@ -1344,7 +1348,7 @@ bool VulkanPipelineCache::ConfigurePipeline(
     }
     const PipelineLayoutProvider* found_pipeline_layout =
         it->second.pipeline_layout.load(std::memory_order_acquire);
-    if (slot) *slot = &*it;
+    if (slot) RememberPipeline(slot, &*it);
     last_pipeline_ = &*it;
     pipeline_out = found_pipeline;
     pipeline_layout_out = found_pipeline_layout;
@@ -1424,7 +1428,10 @@ bool VulkanPipelineCache::ConfigurePipeline(
     }
     storage_write_request_cond_.notify_all();
   }
-  if (slot) { *slot = &pipeline; ++n8_misses_; }
+  if (slot) {
+    RememberPipeline(slot, &pipeline);
+    ++n8_misses_;
+  }
   last_pipeline_ = &pipeline;
   pipeline_out = pipeline.second.pipeline.load(std::memory_order_acquire);
   pipeline_layout_out = pipeline.second.pipeline_layout.load(std::memory_order_acquire);

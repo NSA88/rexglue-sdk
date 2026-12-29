@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 
 namespace rex::graphics::vulkan {
@@ -35,6 +36,31 @@ struct MergedDescriptorSetBind {
   uint32_t first_set = 0;
   uint32_t set_count = 0;
 };
+
+// Four sets can form at most two non-empty runs. Only the shape is
+// precomputed. Handles, offsets and validity remain draw-local.
+struct DescriptorRun {
+  uint8_t first, count;
+  bool constants;
+};
+struct DescriptorRuns {
+  DescriptorRun runs[2];
+  uint8_t count;
+};
+
+inline constexpr auto kDescriptorRuns = [] {
+  std::array<DescriptorRuns, 16> plans{};
+  for (unsigned mask = 1; mask < plans.size(); ++mask) {
+    auto& plan = plans[mask];
+    for (unsigned i = 0; i < 4;) {
+      const auto first = i++;
+      if (!(mask & (1u << first))) continue;
+      while (i < 4 && (mask & (1u << i))) ++i;
+      plan.runs[plan.count++] = {uint8_t(first), uint8_t(i - first), first <= 1 && i > 1};
+    }
+  }
+  return plans;
+}();
 
 // needed: the sets the current pipeline layout uses (bit per set).
 // pending: the needed sets that are not bound to the command buffer yet.

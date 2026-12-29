@@ -682,7 +682,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   // finish it before EndSubmission finalizes it).
   SubmitJob* submit_job_current_ = nullptr;
   std::mutex submit_mutex_;
-  std::condition_variable submit_cv_;
+  // One recording thread (also owns StopSubmitWorker), one submit worker.
+  // Never send a space notification to a worker waiting for work, or vice versa.
+  std::condition_variable submit_space_cv_, submit_work_cv_;
   // Jobs not yet submitted, oldest first (the worker processes the front).
   std::deque<std::unique_ptr<SubmitJob>> submit_queue_;
   std::vector<std::unique_ptr<SubmitJob>> submit_jobs_free_;

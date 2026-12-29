@@ -6584,7 +6584,7 @@ VulkanCommandProcessor::SubmitJob* VulkanCommandProcessor::AcquireSubmitJob() {
     // worker makes progress.
     if (submit_queue_.size() >= kMaxQueuedSubmitJobs) {
       const auto start = n8_submit ? WaitClock::now() : WaitClock::time_point{};
-      submit_cv_.wait(lock, [this]() { return submit_queue_.size() < kMaxQueuedSubmitJobs; });
+      submit_space_cv_.wait(lock, [this]() { return submit_queue_.size() < kMaxQueuedSubmitJobs; });
       if (n8_submit) n8_wait.blocked_us += N8Elapsed(start);
     }
     if (!submit_jobs_free_.empty()) {
@@ -6657,10 +6657,10 @@ VulkanCommandProcessor::SubmitJob* VulkanCommandProcessor::AcquireSubmitJob() {
   bool notify;
   {
     std::lock_guard<std::mutex> lock(submit_mutex_);
-    notify = !n8_submit || (async_submit_ && submit_queue_.empty());
+    notify = async_submit_ && submit_queue_.empty();
     submit_queue_.push_back(std::move(job));
   }
-  if (notify) submit_cv_.notify_all();
+  if (notify) submit_work_cv_.notify_one();
   else ++n8_wait.skipped_wakes;
   return job_raw;
 }
@@ -6791,7 +6791,7 @@ uint32_t VulkanCommandProcessor::GetGpuTimePassCategory(
 void VulkanCommandProcessor::WakeSubmitWorker() {
   submit_publishes_since_wake_ = 0;
   submit_wake_seq_.fetch_add(1, std::memory_order_seq_cst);
-  submit_wake_seq_.notify_all();
+  submit_wake_seq_.notify_one();
 }
 
 void VulkanCommandProcessor::PublishSubmitJob(bool force) {
@@ -6976,12 +6976,11 @@ bool VulkanCommandProcessor::ProcessSubmitJob(SubmitJob& job, bool wait_for_work
 
 void VulkanCommandProcessor::SubmitWorkerMain() {
   rex::thread::set_current_thread_name("GPU Submit");
-  const bool avoid_spurious = n1_vblank::Enabled("FABLE_N8_SUBMIT");
   while (true) {
     SubmitJob* job;
     {
       std::unique_lock<std::mutex> lock(submit_mutex_);
-      submit_cv_.wait(lock, [this]() {
+      submit_work_cv_.wait(lock, [this]() {
         return submit_worker_shutdown_.load(std::memory_order_relaxed) || !submit_queue_.empty();
       });
       if (submit_worker_shutdown_.load(std::memory_order_relaxed)) {
@@ -7000,7 +6999,7 @@ void VulkanCommandProcessor::SubmitWorkerMain() {
       submit_jobs_free_.push_back(std::move(submit_queue_.front()));
       submit_queue_.pop_front();
     }
-    if (was_full || !avoid_spurious) submit_cv_.notify_all();
+    if (was_full) submit_space_cv_.notify_one();
   }
 }
 
@@ -7023,7 +7022,7 @@ void VulkanCommandProcessor::StopSubmitWorker() {
     std::lock_guard<std::mutex> lock(submit_mutex_);
     submit_worker_shutdown_.store(true, std::memory_order_seq_cst);
   }
-  submit_cv_.notify_all();
+  submit_work_cv_.notify_one();
   WakeSubmitWorker();
   submit_worker_.join();
   async_submit_ = false;
@@ -8493,64 +8492,50 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
   if (!texture_count_pixel && !sampler_count_pixel) {
     descriptor_sets_needed &= ~(UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel);
   }
-  uint32_t descriptor_sets_remaining =
+  const uint32_t descriptor_sets_remaining =
       descriptor_sets_needed & ~current_graphics_descriptor_sets_bound_up_to_date_;
-  if (REXCVAR_GET(vulkan_merge_descriptor_set_binds)) {
-    static_assert(SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram == 0 &&
-                      SpirvShaderTranslator::kDescriptorSetConstants == 1 &&
-                      SpirvShaderTranslator::kDescriptorSetTexturesVertex == 2 &&
-                      SpirvShaderTranslator::kDescriptorSetTexturesPixel == 3 &&
-                      SpirvShaderTranslator::kDescriptorSetCount == 4,
-                  "PlanMergedDescriptorSetBind assumes this set numbering");
-    VkDescriptorSet merged_sets[4];
-    MergedDescriptorSetBind merged_bind;
-    if (PlanMergedDescriptorSetBind(descriptor_sets_needed, descriptor_sets_remaining,
-                                    current_graphics_descriptor_set_values_up_to_date_,
-                                    texture_set_layouts[0] == descriptor_set_layout_empty_,
-                                    current_graphics_descriptor_sets_, empty_descriptor_set_,
-                                    merged_sets, merged_bind)) {
-      ++work_stats_.descriptor_set_binds;
-      // Always includes the constants set, the only one with dynamic offsets.
-      deferred_command_buffer_->CmdVkBindDescriptorSets(
-          VK_PIPELINE_BIND_POINT_GRAPHICS,
-          current_guest_graphics_pipeline_layout_->GetPipelineLayout(), merged_bind.first_set,
-          merged_bind.set_count, merged_sets + merged_bind.first_set,
-          SpirvShaderTranslator::kConstantBufferCount, current_constants_dynamic_offsets_);
-      descriptor_sets_remaining = 0;
-    }
-  } else if (n6_batch.TryBind(
-          this, descriptor_sets_needed, descriptor_sets_remaining,
-          current_graphics_descriptor_set_values_up_to_date_,
-          texture_set_layouts[0] == descriptor_set_layout_empty_, current_graphics_descriptor_sets_,
-          n3_profile, [&](uint32_t first, uint32_t count, const VkDescriptorSet* sets) {
-            ++work_stats_.descriptor_set_binds;
-            deferred_command_buffer_->CmdVkBindDescriptorSets(
-                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                current_guest_graphics_pipeline_layout_->GetPipelineLayout(), first, count, sets,
-                SpirvShaderTranslator::kConstantBufferCount, current_constants_dynamic_offsets_);
-          })) {
-    descriptor_sets_remaining = 0;
-  }
-  uint32_t descriptor_set_index;
-  while (rex::bit_scan_forward(descriptor_sets_remaining, &descriptor_set_index)) {
-    uint32_t descriptor_set_mask_tzcnt =
-        rex::tzcnt(~(descriptor_sets_remaining | ((UINT32_C(1) << descriptor_set_index) - 1)));
+  if (!descriptor_sets_remaining) return true;
+  static_assert(SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram == 0 &&
+                SpirvShaderTranslator::kDescriptorSetConstants == 1 &&
+                SpirvShaderTranslator::kDescriptorSetTexturesVertex == 2 &&
+                SpirvShaderTranslator::kDescriptorSetTexturesPixel == 3 &&
+                SpirvShaderTranslator::kDescriptorSetCount == 4);
+  const auto& plan = kDescriptorRuns[descriptor_sets_remaining];
+  const bool legacy = n6_batch.owner == this;
+  const bool log = legacy && n3_profile && !REXCVAR_GET(vulkan_merge_descriptor_set_binds);
+  if (log) n6_batch.stats.original_binds += plan.count;
+  auto bind = [&](uint32_t first, uint32_t count, const VkDescriptorSet* sets, bool constants) {
     ++work_stats_.descriptor_set_binds;
-    // The constants set is the only one with dynamic descriptors.
-    const bool binds_constants =
-        descriptor_set_index <= SpirvShaderTranslator::kDescriptorSetConstants &&
-        descriptor_set_mask_tzcnt > SpirvShaderTranslator::kDescriptorSetConstants;
     deferred_command_buffer_->CmdVkBindDescriptorSets(
         VK_PIPELINE_BIND_POINT_GRAPHICS,
-        current_guest_graphics_pipeline_layout_->GetPipelineLayout(), descriptor_set_index,
-        descriptor_set_mask_tzcnt - descriptor_set_index,
-        current_graphics_descriptor_sets_ + descriptor_set_index,
-        binds_constants ? SpirvShaderTranslator::kConstantBufferCount : 0,
-        binds_constants ? current_constants_dynamic_offsets_ : nullptr);
-    if (descriptor_set_mask_tzcnt >= 32) {
-      break;
+        current_guest_graphics_pipeline_layout_->GetPipelineLayout(), first, count, sets,
+        constants ? SpirvShaderTranslator::kConstantBufferCount : 0,
+        constants ? current_constants_dynamic_offsets_ : nullptr);
+  };
+  bool merged = false;
+  if ((descriptor_sets_remaining & ~1u) == 0b1010) {
+    const bool upstream = REXCVAR_GET(vulkan_merge_descriptor_set_binds);
+    if (upstream || legacy) {
+      if (log) ++n6_batch.stats.candidates;
+      const bool empty = texture_set_layouts[0] == descriptor_set_layout_empty_;
+      VkDescriptorSet sets[4];
+      MergedDescriptorSetBind span;
+      merged = PlanMergedDescriptorSetBind(
+          descriptor_sets_needed, descriptor_sets_remaining,
+          current_graphics_descriptor_set_values_up_to_date_, empty,
+          current_graphics_descriptor_sets_, upstream ? empty_descriptor_set_ : n6_batch.empty,
+          sets, span);
+      if (merged) {
+        bind(span.first_set, span.set_count, sets + span.first_set, true);
+        if (log) ++(empty ? n6_batch.stats.via_empty : n6_batch.stats.via_vertex);
+      }
     }
-    descriptor_sets_remaining &= ~((UINT32_C(1) << descriptor_set_mask_tzcnt) - 1);
+  }
+  if (!merged) {
+    for (unsigned i = 0; i < plan.count; ++i) {
+      const auto& run = plan.runs[i];
+      bind(run.first, run.count, current_graphics_descriptor_sets_ + run.first, run.constants);
+    }
   }
   current_graphics_descriptor_sets_bound_up_to_date_ |= descriptor_sets_needed;
 

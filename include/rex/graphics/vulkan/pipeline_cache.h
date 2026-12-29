@@ -398,9 +398,9 @@ class VulkanPipelineCache {
 
   // Mutated only on the processor thread. Node addresses survive map rehashes.
   using N8Entry = std::pair<const PipelineDescription, Pipeline>;
-  N8Entry* n8_recent_[128]{};
+  N8Entry* n8_recent_[128][2]{};
   bool n8_enabled_ = false;
-  uint64_t n8_hits_ = 0, n8_probes_ = 0, n8_misses_ = 0;
+  uint64_t n8_secondary_hits_ = 0, n8_hits_ = 0, n8_probes_ = 0, n8_misses_ = 0;
   std::filesystem::path n8_base_;
   std::mutex n8_cost_mutex_;
   std::unordered_map<uint64_t,uint32_t> n8_costs_;

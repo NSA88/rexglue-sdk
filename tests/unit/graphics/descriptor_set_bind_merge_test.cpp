@@ -12,6 +12,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "graphics/vulkan/descriptor_set_bind_merge.h"
+#include "graphics/vulkan/recent_pipeline.h"
 
 using rex::graphics::vulkan::MergedDescriptorSetBind;
 using rex::graphics::vulkan::PlanMergedDescriptorSetBind;
@@ -103,4 +104,49 @@ TEST_CASE("PlanMergedDescriptorSetBind", "[graphics][vulkan][descriptor_sets]") 
     CHECK(PlanMergedDescriptorSetBind(kAllSets, 0b1010, kAllSets, false, null_shared, kEmpty,
                                       merged, plan));
   }
+}
+
+TEST_CASE("Vulkan binding runs cover each pending descriptor exactly once", "[graphics]") {
+  using namespace rex::graphics::vulkan;
+  for (unsigned mask = 0; mask < 16; ++mask) {
+    const auto& plan = kDescriptorRuns[mask];
+    unsigned seen = 0, offsets = 0, end = 0;
+    REQUIRE(plan.count <= 2);
+    for (unsigned i = 0; i < plan.count; ++i) {
+      auto run = plan.runs[i];
+      if (i) REQUIRE(run.first > end);
+      REQUIRE(run.count > 0);
+      end = run.first + run.count;
+      REQUIRE(end <= 4);
+      const unsigned sets = ((1u << run.count) - 1) << run.first;
+      REQUIRE(run.constants == bool(sets & 2));
+      offsets += run.constants;
+      seen |= sets;
+    }
+    REQUIRE(seen == mask);
+    REQUIRE(offsets == unsigned(bool(mask & 2)));
+  }
+}
+
+TEST_CASE("Recent Vulkan pipelines require full keys even on collisions", "[graphics]") {
+  using namespace rex::graphics::vulkan;
+  struct Node { int first; };
+  Node a{1}, b{2}, c{3};
+  Node* slots[2]{};
+  bool second = true;
+  REQUIRE_FALSE(FindRecentPipeline(slots, 1, second));
+  RememberPipeline(slots, &a);
+  RememberPipeline(slots, &b);
+  REQUIRE_FALSE(FindRecentPipeline(slots, 3, second));
+  REQUIRE(FindRecentPipeline(slots, 1, second) == &a);
+  REQUIRE(second);
+  RememberPipeline(slots, &a);
+  REQUIRE(FindRecentPipeline(slots, 1, second) == &a);
+  REQUIRE_FALSE(second);
+  RememberPipeline(slots, &c);
+  REQUIRE_FALSE(FindRecentPipeline(slots, 2, second));
+  REQUIRE(FindRecentPipeline(slots, 1, second) == &a);
+  REQUIRE(second);
+  slots[0] = slots[1] = nullptr;
+  REQUIRE_FALSE(FindRecentPipeline(slots, 1, second));
 }
