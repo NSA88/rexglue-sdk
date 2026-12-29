@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include "edram_dump_dispatch.h"
 
 namespace rex::graphics::vulkan::n6_copy {
 
@@ -42,21 +43,8 @@ inline Stats* Measure() {
 template <typename Dispatch>
 uint32_t Combine(Dispatch* work, uint32_t count, uint32_t pitch, uint32_t base,
                  uint32_t shift, uint32_t groups_x_per_tile, uint32_t tile_count) {
-  if (count < 2 || shift || !pitch || !groups_x_per_tile || base >= tile_count) return count;
-  uint64_t total = 0;
-  for (uint32_t i = 0; i < count; ++i) {
-    const auto& d = work[i];
-    if (!d.height_tiles || !d.width_tiles || d.width_tiles > pitch ||
-        (d.height_tiles > 1 && d.width_tiles != pitch) ||
-        d.offset != uint64_t(work[0].offset) + total) return count;
-    total += uint64_t(d.height_tiles) * d.width_tiles;
-    if (uint64_t(work[0].offset) + total > tile_count || total * groups_x_per_tile > 65535) {
-      return count;
-    }
-  }
-  work[0].width_tiles = uint32_t(total);
-  work[0].height_tiles = 1;
-  return 1;
+  if (shift || base >= tile_count) return count;
+  return JoinEdramDumpDispatches(work, count, pitch, groups_x_per_tile, tile_count);
 }
 
 }  // namespace rex::graphics::vulkan::n6_copy

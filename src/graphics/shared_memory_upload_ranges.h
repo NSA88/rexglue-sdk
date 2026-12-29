@@ -11,7 +11,6 @@
 #pragma once
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -41,22 +40,6 @@ inline void AppendUploadPageRange(std::vector<std::pair<uint32_t, uint32_t>>& ru
     }
   }
   runs.emplace_back(page_start, page_count);
-}
-
-// Fingerprints are computed from guest pages before staging. A CPU write
-// between hashing A and copying B can leave the host copy tagged as A.
-// If the guest returns to A, the next upload would incorrectly be skipped.
-// Recheck the protection bits after the copy and retire only suspect hashes.
-// Never read the upload mapping back (it may be write-combined).
-template <typename Resident, typename HashAt>
-inline void ValidateStagedPageHashes(uint32_t first, uint32_t count, Resident resident,
-                                     HashAt hash_at) {
-  // Keep the staging reads ahead of the optimistic validity check.
-  std::atomic_thread_fence(std::memory_order_acq_rel);
-  if (!count || resident(first, count)) return;
-  for (uint32_t page = first; page < first + count; ++page) {
-    if (count == 1 || !resident(page, 1)) hash_at(page) = 0;
-  }
 }
 
 }  // namespace rex::graphics

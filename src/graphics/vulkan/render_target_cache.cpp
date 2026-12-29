@@ -49,6 +49,13 @@
 REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
                       "Vulkan render target implementation path")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(vulkan_batch_edram_dumps, false, "GPU/Vulkan",
+                    "When render targets are written to the EDRAM buffer for a resolve, dump "
+                    "whole rows of tiles with one compute dispatch instead of up to three, and "
+                    "set the EDRAM and source descriptor sets and the first push constants "
+                    "with one call each")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(edram_merge_tiles, true, "GPU/Vulkan",
                     "When the game renders the frame in two tiles (the same draws twice, the "
                     "second time with a window offset, because the frame doesn't fit EDRAM), "
@@ -7532,7 +7539,7 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
   uint32_t last_offsets = 0;
   bool pitches_bound = false, offsets_bound = false;
   bool all_pipelines_available = true;
-  const bool n6_enabled = n6_copy::Enabled();
+  const bool n6_enabled = n6_copy::Enabled() || REXCVAR_GET(vulkan_batch_edram_dumps);
   auto* n6_stats = n6_copy::Measure();
   static_assert(kDumpDescriptorSetEdram == 0 && kDumpDescriptorSetSource == 1 &&
                 kDumpDescriptorSetCount == 2);

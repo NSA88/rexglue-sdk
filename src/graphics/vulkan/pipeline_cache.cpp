@@ -62,6 +62,18 @@ REXCVAR_DEFINE_INT32(
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(vulkan_pipeline_driver_cache, true, "GPU/Vulkan",
+                    "Give the driver an in-memory pipeline cache when creating graphics "
+                    "pipelines, so it can reuse compilation work between pipelines that share "
+                    "shaders. Kept for the session only, never written to disk")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(vulkan_skip_placeholder_on_wait, true, "GPU/Vulkan",
+                    "With async_shader_compilation and async_pipeline_wait, create a new "
+                    "pipeline directly instead of first creating a placeholder pipeline that the "
+                    "draw would never use, since the draw waits for the real one anyway")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -372,7 +384,8 @@ bool VulkanPipelineCache::Initialize() {
 
   // Let the driver reuse compilation work across the warm-up queue and
   // later guest draws. Zero flags request Vulkan's internal synchronization.
-  const bool use_driver_cache = !n1_vblank::Enabled("FABLE_N1_NO_DRIVER_CACHE");
+  const bool use_driver_cache = REXCVAR_GET(vulkan_pipeline_driver_cache) &&
+                                !n1_vblank::Enabled("FABLE_N1_NO_DRIVER_CACHE");
   const auto get_proc = vulkan_device->vulkan_instance()->functions().vkGetDeviceProcAddr;
   const auto device = vulkan_device->device();
   if (use_driver_cache && get_proc && !n1_driver_cache_) {
@@ -1354,7 +1367,8 @@ bool VulkanPipelineCache::ConfigurePipeline(
   // the real pipeline immediately, do not compile a discard-only graphics
   // pipeline first. A previously queued job still uses the normal wait path.
   const bool use_async = REXCVAR_GET(async_shader_compilation) &&
-                         !REXCVAR_GET(async_pipeline_wait) && !creation_threads_.empty() &&
+                         !(REXCVAR_GET(vulkan_skip_placeholder_on_wait) && REXCVAR_GET(async_pipeline_wait)) &&
+                         !creation_threads_.empty() &&
                          pixel_shader && placeholder_pixel_shader_ != VK_NULL_HANDLE;
   uint8_t async_priority = pipeline_util::kPriorityLowest;
   if (use_async) {

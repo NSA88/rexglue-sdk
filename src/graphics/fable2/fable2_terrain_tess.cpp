@@ -9,10 +9,30 @@
 #include <rex/graphics/registers.h>
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
+#include <rex/platform.h>
 #include <rex/types.h>
 
-REXCVAR_DEFINE_INT32(terrain_tess_simd, 1, "GPU",
-                     "Fable II terrain kernel: 0 scalar, 1 four-vertex SIMD, 2 verify SIMD against scalar")
+// The four-vertex path (by darokk, adapted by NSA88) needs Clang's vector
+// extensions and fable2_terrain_tess_vs_simd.inc, which the build generates from
+// fable2_terrain_tess_vs.inc (tools/generate_terrain_tess_simd.py, run from
+// src/graphics/CMakeLists.txt). Without either, every vertex takes the scalar path.
+// Both paths give the same bits. With the SDK's -ffp-model=strict the four-vertex
+// path measured about twice as fast on x86-64 and about half as fast on arm64, so
+// it is the default on x86-64 only.
+#if REX_COMPILER_CLANG && defined(REX_FABLE2_TERRAIN_TESS_SIMD)
+#define REX_TERRAIN_TESS_SIMD 1
+#else
+#define REX_TERRAIN_TESS_SIMD 0
+#endif
+#if REX_ARCH_AMD64
+#define REX_TERRAIN_TESS_SIMD_DEFAULT 1
+#else
+#define REX_TERRAIN_TESS_SIMD_DEFAULT 0
+#endif
+
+REXCVAR_DEFINE_INT32(terrain_tess_simd, REX_TERRAIN_TESS_SIMD_DEFAULT, "GPU",
+                     "Fable II terrain kernel: 0 scalar, 1 four-vertex SIMD, 2 verify SIMD against "
+                     "scalar (logs and repairs any difference)")
     .range(0, 2)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
@@ -32,7 +52,9 @@ void RunTerrainTessVS(float r[16][4], const ConstantFn& C, const SampleFn& sampl
 #include "fable2_terrain_tess_vs.inc"
 }
 
-#if REX_COMPILER_CLANG
+#if REX_TERRAIN_TESS_SIMD
+// Four vertices of the shader, one per lane: the same statements on four-lane
+// vectors, with each predicated store turned into a per-lane select.
 using TerrainFloat = float __attribute__((ext_vector_type(4)));
 using TerrainMask = int32_t __attribute__((ext_vector_type(4)));
 
@@ -188,7 +210,7 @@ bool ComputeFable2TerrainTess(const RegisterFile& regs, memory::Memory& memory,
     }
   };
   uint32_t vertex = 0;
-#if REX_COMPILER_CLANG
+#if REX_TERRAIN_TESS_SIMD
   const int32_t simd_mode = REXCVAR_GET(terrain_tess_simd);
   if (simd_mode) {
     const auto vector_constant = [&](uint32_t index, uint32_t component) -> TerrainFloat {

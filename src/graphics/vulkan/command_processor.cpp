@@ -63,6 +63,7 @@
 #include "light_probe.h"
 #include "edge_burst.h"
 #include "n1_index_binding.h"
+#include "constant_register_copy.h"
 #include "n3_vertex_batch.h"
 #include "n5_float_constants.h"
 #include "n6_descriptor_batch.h"
@@ -71,6 +72,18 @@
 #include "descriptor_set_bind_merge.h"
 
 // Legacy backend compatibility aliases for shared readback controls.
+REXCVAR_DEFINE_BOOL(vulkan_reuse_index_buffer_binding, true, "GPU/Vulkan",
+                    "Bind guest memory as the index buffer once, at offset 0, and select each "
+                    "draw's indices with firstIndex, instead of binding it again at the address "
+                    "of the indices for every indexed draw")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(vulkan_batch_vertex_buffer_requests, true, "GPU/Vulkan",
+                    "Request the vertex buffers a draw needs from guest memory together (up to "
+                    "8 at a time), so that those with changed data are uploaded with one copy "
+                    "and barrier instead of one each")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
                     "Read render-to-texture results on the CPU")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -1106,9 +1119,9 @@ bool VulkanCommandProcessor::CompileGlslToSpirv(VkShaderStageFlagBits stage,
 }
 
 bool VulkanCommandProcessor::SetupContext() {
-  n1_index_binding.Reset(n1::IndexReuseEnabled());
+  n1_index_binding.Reset(REXCVAR_GET(vulkan_reuse_index_buffer_binding) && n1::IndexReuseEnabled());
   static_assert(kGpuTimestampSlots == 64);
-  n3_batch = !n1_vblank::Enabled("FABLE_N3_NO_BATCH");
+  n3_batch = REXCVAR_GET(vulkan_batch_vertex_buffer_requests) && !n1_vblank::Enabled("FABLE_N3_NO_BATCH");
   n8_submit = n1_vblank::Enabled("FABLE_N8_SUBMIT");
   n8_wait = {};
   n3_profile = false;
@@ -2677,15 +2690,7 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
       return true;
     }
 
-    uint32_t differences = 0;
-    for (uint32_t i = 0; i < num_registers; ++i) {
-      uint32_t value;
-      std::memcpy(&value, base + i, sizeof(value));
-      value = rex::byte_swap(value);
-      differences |= dest[i] ^ value;
-      dest[i] = value;
-    }
-    return differences != 0;
+    return CopyAndSwapRegistersReportingChange(dest, base, num_registers);
   };
 
   if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&

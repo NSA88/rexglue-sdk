@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-#include "../shared_memory_upload_ranges.h"
+#include <rex/graphics/vertex_fetch_validity.h>
 
 #include <rex/assert.h>
 #include <rex/cvar.h>
@@ -32,6 +32,12 @@
 
 REXCVAR_DECLARE(bool, log_guest_fps);
 
+REXCVAR_DEFINE_BOOL(vulkan_skip_unchanged_upload_barrier, true, "GPU/Vulkan",
+                    "With shared_memory_skip_unchanged_uploads, when none of the pages to "
+                    "upload has changed, don't end the render pass and place a transfer "
+                    "barrier for the copy that isn't made")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(vulkan_sparse_shared_memory, true, "GPU/Vulkan",
                     "Use sparse shared memory on Vulkan")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -45,6 +51,7 @@ thread_local uint32_t staged_page_rechecks = 0;
 namespace {
 
 bool DeferMainUploads() {
+  if (!REXCVAR_GET(vulkan_skip_unchanged_upload_barrier)) return false;
   static const bool enabled = [] {
     const char* off = std::getenv("FABLE_N1_NO_UPLOAD");
     return !off || std::strcmp(off, "1") != 0;

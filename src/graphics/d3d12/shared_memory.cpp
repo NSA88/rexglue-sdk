@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-#include "../shared_memory_upload_ranges.h"
+#include <rex/graphics/vertex_fetch_validity.h>
 
 #include <rex/assert.h>
 #include <rex/cvar.h>

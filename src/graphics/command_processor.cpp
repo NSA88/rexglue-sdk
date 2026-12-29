@@ -520,7 +520,7 @@ bool CommandProcessor::ShouldForceReadbackResolve(uint32_t base) const {
     if (end == std::string::npos) {
       end = spec.size();
     }
-    std::string_view token = spec.substr(start, end - start);
+    std::string_view token = std::string_view(spec).substr(start, end - start);
     // Trim surrounding whitespace.
     while (!token.empty() && std::isspace(static_cast<unsigned char>(token.front()))) {
       token.remove_prefix(1);
